@@ -1,0 +1,20 @@
+# Môi trường Python
+.venv/
+__pycache__/
+*.pyc
+
+# Dữ liệu chạy job — không giữ lịch sử theo quyết định đã chốt
+*.pdf
+*.xlsx
+
+# Dữ liệu cử tri là PII — không commit output thật
+KHUVUC*.xlsx
+*_CHECKPOINT.json
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
