@@ -80,6 +80,10 @@ class OcrEngine:
         self,
         cell_images: list[np.ndarray],
         allowlist: str | None = None,
+        text_threshold: float = 0.7,
+        low_text: float = 0.4,
+        contrast_ths: float = 0.1,
+        adjust_contrast: float = 0.5,
     ) -> list[CellOcrResult]:
         """
             OCR một batch ảnh ô (numpy, cùng loại cột) bằng EasyOCR.
@@ -87,12 +91,28 @@ class OcrEngine:
             Ảnh không cần cùng kích thước đầu vào — tự pad (không resize méo) về
             kích thước lớn nhất trong batch, vì stretch-resize làm méo chữ số/
             ký tự nhỏ (STT, CCCD) và giảm độ chính xác.
+
+            text_threshold/low_text/contrast_ths/adjust_contrast: tham số gốc
+            của EasyOCR — giá trị mặc định ở đây TRÙNG với mặc định thư viện
+            (an toàn cho các cột đã dùng ổn định như STT/ngày/CCCD/dân tộc).
+            Cột checkbox cần ngưỡng THẤP HƠN NHIỀU (xem read_checkbox_column
+            trong cell_readers.py) vì dấu X mờ/nhỏ — bản gốc dùng
+            text_threshold=0.2, low_text=0.1 chuyên cho checkbox, khác hẳn
+            mặc định 0.7/0.4 dùng cho các cột còn lại.
         """
         if not cell_images:
             return []
 
         padded = _pad_to_common_size(cell_images)
-        raw_results = self.easyocr_reader.readtext_batched(padded, allowlist=allowlist, detail=1)
+        raw_results = self.easyocr_reader.readtext_batched(
+            padded,
+            allowlist=allowlist,
+            detail=1,
+            text_threshold=text_threshold,
+            low_text=low_text,
+            contrast_ths=contrast_ths,
+            adjust_contrast=adjust_contrast,
+        )
 
         results: list[CellOcrResult] = []
         for per_image in raw_results:
@@ -130,13 +150,33 @@ class OcrEngine:
 
     def detect_text_boxes(self, img_bgr: np.ndarray, **detect_kwargs):
         """
-            Chỉ chạy bước detect (không recognize) của EasyOCR.
+            Chỉ chạy bước detect (không recognize) của EasyOCR trên MỘT ảnh.
 
             Dùng khi cần tự nhóm bounding box theo dòng trước khi đưa từng dòng
             qua VietOCR — trường hợp cột Tên/Địa chỉ có nhiều dòng trong 1 ô,
             giống pipeline hai tầng của bản gốc.
         """
         return self.easyocr_reader.detect(img_bgr, **detect_kwargs)
+
+    def batch_detect_lines(self, cell_images: list[np.ndarray]) -> list[list[tuple[int, int, int, int]]]:
+        """
+            Detect text box theo batch cho NHIỀU ảnh ô cùng lúc (1 batch forward
+            pass qua detector — xem ghi chú đầu file). Trả về list box (x1,x2,y1,y2)
+            mỗi ảnh, CHƯA gộp theo dòng — cell_readers.py chịu trách nhiệm gộp dòng
+            theo toạ độ Y trước khi đưa qua batch_read_vietnamese.
+
+            Đã xác minh bằng cách chạy thật: detect() không tự nhận batch ảnh trực
+            tiếp — phải qua reformat_input_batched() để stack ảnh trước, giống hệt
+            cách readtext_batched() làm nội bộ.
+        """
+        if not cell_images:
+            return []
+        from easyocr.utils import reformat_input_batched
+
+        padded = _pad_to_common_size(cell_images)
+        img_stack, _grey_stack = reformat_input_batched(padded)
+        horizontal_list_agg, _free_list_agg = self.easyocr_reader.detect(img_stack, reformat=False)
+        return horizontal_list_agg
 
 
 def _pad_to_common_size(images: list[np.ndarray]) -> list[np.ndarray]:

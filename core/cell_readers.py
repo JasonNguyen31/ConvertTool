@@ -1,0 +1,606 @@
+"""
+    Đọc từng loại ô (STT, tên, ngày sinh, checkbox, CCCD, dân tộc, địa chỉ, ghi
+    chú) từ ảnh trang đã biết row_boundaries/col_boundaries (từ pdf_pipeline.py),
+    dùng OcrEngine (ocr_engine.py) để OCR theo batch — không gọi OCR từng ô một.
+
+    KHÔNG chứa regex chuẩn hoá/sửa lỗi OCR theo nội dung (VD sửa "HUYNH"→"HUỲNH")
+    — đó là việc của text_cleaning.py. Module này chỉ trả về text thô + confidence
+    mỗi ô, cộng với việc xác định hàng nào là dữ liệu thật (không phải header).
+
+    Thứ tự cột (0-based, khớp col_boundaries có 15 mốc = 14 cột):
+    0 STT | 1 Họ và tên | 2 Ngày sinh | 3 Nam | 4 Nữ | 5 CCCD | 6 Dân tộc
+    7 Thường trú | 8 Tạm trú | 9 Nơi ở hiện tại | 10 Bầu cử ĐBQH
+    11 Tỉnh/TP | 12 Xã/Phường | 13 Ghi chú
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from core.ocr_engine import CellOcrResult, OcrEngine
+from core.text_cleaning import (
+    clean_cccd,
+    clean_checkbox,
+    clean_date,
+    clean_ethnic,
+    clean_ghi_chu,
+    clean_name,
+    clean_text,
+    normalize_cccd_pattern,
+)
+
+_STT_ALLOWLIST = "0123456789"
+_DATE_ALLOWLIST = "0123456789/"
+_CCCD_ALLOWLIST = "0123456789xX"
+_CHECKBOX_ALLOWLIST = "xX"
+
+# Nhãn header gốc (từ ConvertTool.py: SINGLE_COLS, SUB_HEADERS, GROUP_HEADERS)
+# — dùng để loại hàng header lọt qua bộ lọc STT (VD OCR nhiễu ra 1 số hợp lệ
+# ở hàng header). So khớp theo dạng đã bỏ dấu, uppercase, gộp khoảng trắng.
+_HEADER_LABELS_RAW = [
+    "STT", "Họ và tên", "Ngày tháng năm sinh", "Nam", "Nữ", "Số căn cước",
+    "Dân tộc", "Bầu cử ĐBQH", "Ghi chú", "Nơi cư trú", "Bầu cử đại biểu",
+    "Thường trú", "Tạm trú", "Nơi ở hiện tại", "Tỉnh, thành phố", "Xã/phường, đặc khu",
+]
+
+
+def _normalize_for_match(text: str) -> str:
+    base = unicodedata.normalize("NFD", text.replace("\n", " "))
+    base = "".join(c for c in base if unicodedata.category(c) != "Mn")
+    base = base.replace("Đ", "D").replace("đ", "d")
+    base = re.sub(r"[^\w\s]", " ", base)  # bỏ dấu câu (,/() ...) — chỉ giữ chữ/số/khoảng trắng
+    return re.sub(r"\s+", " ", base).strip().upper()
+
+
+_HEADER_LABELS_NORM = {_normalize_for_match(label) for label in _HEADER_LABELS_RAW}
+# Chỉ dùng nhãn ≥2 từ để so khớp theo token — nhãn 1 từ như "NAM"/"NỮ"/"STT"
+# dễ trùng ngẫu nhiên với tên người thật (VD "NGUYỄN VĂN NAM"), sẽ loại nhầm
+# dữ liệu hợp lệ nếu đưa vào so khớp.
+_MULTI_WORD_HEADER_LABELS = {label for label in _HEADER_LABELS_NORM if len(label.split()) >= 2}
+_COL_NUMBER_PATTERN = re.compile(r"^\(\s*\d+[a-z]?\s*\)$")
+
+
+@dataclass
+class RowCells:
+    """Kết quả OCR thô 1 hàng — 14 CellOcrResult, chỉ số khớp bảng cột ở trên."""
+
+    cells: list[CellOcrResult] = field(default_factory=list)
+
+    def text(self, col: int) -> str:
+        return self.cells[col].text if col < len(self.cells) else ""
+
+
+def _crop(img_np: np.ndarray, y1: int, y2: int, x1: int, x2: int, pad: int = 0) -> np.ndarray:
+    h, w = img_np.shape[:2]
+    y1 = max(0, y1 - pad)
+    y2 = min(h, y2 + pad)
+    x1 = max(0, x1 - pad)
+    x2 = min(w, x2 + pad)
+    return img_np[y1:y2, x1:x2]
+
+
+def _to_bgr(img_np_rgb: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img_np_rgb, cv2.COLOR_RGB2BGR)
+
+
+# ---- Xác định hàng nào là dữ liệu thật (không phải header) ----
+# Auto-detect theo nội dung cột STT: hàng nào OCR ra số nguyên dương hợp lệ
+# mới coi là dữ liệu — không dùng số hàng header cố định, vì số hàng header
+# khác nhau giữa các mẫu PDF (đã xác nhận thực nghiệm với KHUVUC1.pdf và
+# KVBH.pdf — xem trao đổi trước khi viết module này).
+
+def _looks_like_header_label(text: str) -> bool:
+    """True nếu text khớp 1 nhãn header đã biết, hoặc khớp dạng số cột
+    "(1)", "(7a)"... — dùng để loại header lọt qua bộ lọc STT.
+
+    So khớp theo TOKEN (không phải substring cứng) vì OCR hàng header thường
+    lẫn rác (VD bleed từ logo/con dấu phía trên): cần ≥2 token trùng VÀ trùng
+    ≥60% số token của nhãn mới coi là khớp — đủ chịu được rác dư, nhưng vẫn
+    tránh trùng ngẫu nhiên với tên người thật.
+    """
+    if _COL_NUMBER_PATTERN.match(text.strip()):
+        return True
+
+    norm = _normalize_for_match(text)
+    if not norm:
+        return False
+
+    tokens = set(norm.split())
+    for label in _MULTI_WORD_HEADER_LABELS:
+        label_tokens = set(label.split())
+        overlap = tokens & label_tokens
+        if len(overlap) >= 2 and len(overlap) / len(label_tokens) >= 0.6:
+            return True
+    return False
+
+
+def find_data_row_indices(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    col_boundaries: list[int],
+) -> list[int]:
+    """Xác định hàng nào là dữ liệu thật — theo đúng triết lý bản gốc
+    (is_spurious_header_row trong ConvertTool.py): OCR nội dung TRƯỚC, phân
+    loại DỰA TRÊN NỘI DUNG TỔNG THỂ của hàng, không phụ thuộc riêng 1 cột.
+
+    Bản đầu tiên của hàm này chỉ dùng cột STT làm tiêu chí duy nhất — sai,
+    vì STT là cột OCR kém tin cậy nhất (README gốc ghi rõ). Khi STT OCR thất
+    bại hoàn toàn (không phải đọc sai — không đọc ra được gì), hàng dữ liệu
+    thật bị loại nhầm dù cột Tên vẫn đọc ra tên người rõ ràng — đã xác nhận
+    thực nghiệm mất 4/9 hàng thật vì lý do này.
+
+    Cách đúng: OCR cả 2 cột STT và Tên cho TẤT CẢ hàng, coi là dữ liệu nếu
+    ÍT NHẤT MỘT trong hai không rỗng và không giống nhãn header — không đòi
+    hỏi riêng STT phải hợp lệ.
+    """
+    num_rows = len(row_boundaries) - 1
+    if num_rows <= 0:
+        return []
+
+    x1_stt, x2_stt = col_boundaries[0], col_boundaries[1]
+    stt_crops = [
+        _to_bgr(_crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1_stt, x2_stt, pad=5))
+        for i in range(num_rows)
+    ]
+    stt_results = engine.batch_read_generic(stt_crops, allowlist=_STT_ALLOWLIST)
+
+    x1_name, x2_name = col_boundaries[1], col_boundaries[2]
+    name_crops = [
+        _to_bgr(_crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1_name, x2_name, pad=5))
+        for i in range(num_rows)
+    ]
+    name_results = engine.batch_read_generic(name_crops, allowlist=None)
+
+    data_rows = []
+    for i, (stt_r, name_r) in enumerate(zip(stt_results, name_results)):
+        stt_text = stt_r.text.strip()
+        name_text = name_r.text.strip()
+        if not stt_text and not name_text:
+            continue  # hàng trống hoàn toàn — chắc chắn không phải dữ liệu
+        if _looks_like_header_label(name_text) or _looks_like_header_label(stt_text):
+            continue  # khớp nhãn header hoặc dạng số cột "(1)", "(7a)"...
+        data_rows.append(i)
+    return data_rows
+
+
+# ---- Cột đơn giản: STT, ngày sinh, CCCD, dân tộc — 1 dòng, không cần tiếng Việt có dấu ----
+def read_simple_column(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    row_indices: list[int],
+    x1: int,
+    x2: int,
+    allowlist: str | None = None,
+    pad: int = 5,
+) -> list[CellOcrResult]:
+    """OCR 1 cột (theo row_indices đã lọc là dữ liệu thật) bằng 1 batch call."""
+    crops = [
+        _to_bgr(_crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1, x2, pad=pad))
+        for i in row_indices
+    ]
+    return engine.batch_read_generic(crops, allowlist=allowlist)
+
+
+def read_stt_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[0], col_boundaries[1]
+    return read_simple_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, allowlist=_STT_ALLOWLIST)
+
+
+def read_date_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[2], col_boundaries[3]
+    return read_simple_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, allowlist=_DATE_ALLOWLIST)
+
+
+def read_cccd_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[5], col_boundaries[6]
+    return read_simple_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, allowlist=_CCCD_ALLOWLIST)
+
+
+def read_ethnic_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[6], col_boundaries[7]
+    return read_simple_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, allowlist=None)
+
+
+def read_ghichu_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[13], col_boundaries[14]
+    return read_simple_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, allowlist=None)
+
+
+# ---- Checkbox: Nam, Nữ, Bầu cử ĐBQH, Tỉnh/TP, Xã/Phường ----
+_CLAHE_CHECKBOX = cv2.createCLAHE(clipLimit=5.0, tileGridSize=(2, 2))
+
+
+def _checkbox_variants(cell_bgr: np.ndarray) -> list[np.ndarray]:
+    """4 biến thể ảnh cho 1 ô checkbox đã scale 4x — CLAHE, Otsu, đảo Otsu,
+    ảnh gốc — giống hệt kỹ thuật bản gốc (ocr_checkbox_cell). Dấu X trên
+    checkbox thường mờ/nhỏ, 1 biến thể duy nhất hay bỏ sót — vote đa biến thể
+    (bất kỳ biến thể nào detect X → coi là X) đáng tin hơn nhiều.
+    """
+    scaled = cv2.resize(cell_bgr, (cell_bgr.shape[1] * 4, cell_bgr.shape[0] * 4), interpolation=cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
+    gray_clahe = _CLAHE_CHECKBOX.apply(gray)
+    _, gray_otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    gray_inv = cv2.bitwise_not(gray_otsu)
+    return [gray_clahe, gray_otsu, gray_inv, scaled]
+
+
+def read_checkbox_column(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    row_indices: list[int],
+    x1: int,
+    x2: int,
+) -> list[CellOcrResult]:
+    """
+        OCR 1 cột checkbox — scale 4x + 4 biến thể ảnh + ngưỡng thấp
+        (text_threshold=0.2, low_text=0.1, giống bản gốc — mặc định EasyOCR
+        0.7/0.4 QUÁ CAO, bỏ sót phần lớn dấu X mờ trên checkbox nhỏ).
+
+        Vẫn giữ đúng tinh thần batch hoá: gộp TẤT CẢ biến thể của TẤT CẢ hàng
+        trong cột thành 1 batch call duy nhất (không phải 4 lệnh gọi × N hàng
+        rời rạc), rồi vote theo hàng: bất kỳ biến thể nào detect được X →
+        hàng đó = 'X', confidence = confidence CAO NHẤT trong các biến thể
+        detect ra X (bằng chứng mạnh nhất quyết định).
+
+        Không xử lý fallback suy đoán từ tên (Nam/Nữ conflict) ở đây — đó là
+        logic nghiệp vụ xuyên cột, xử lý ở bước gộp kết quả trang (read_page).
+    """
+    crops = [
+        _to_bgr(_crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1, x2, pad=8))
+        for i in row_indices
+    ]
+
+    variant_images: list[np.ndarray] = []
+    variant_owner: list[int] = []  # chỉ số hàng (trong crops) mà mỗi biến thể thuộc về
+    for row_idx, crop in enumerate(crops):
+        if crop.size == 0 or min(crop.shape[:2]) < 2:
+            continue
+        for variant in _checkbox_variants(crop):
+            variant_images.append(variant)
+            variant_owner.append(row_idx)
+
+    if not variant_images:
+        return [CellOcrResult(text="", confidence=0.0) for _ in crops]
+
+    variant_results = engine.batch_read_generic(
+        variant_images,
+        allowlist=_CHECKBOX_ALLOWLIST,
+        text_threshold=0.2,
+        low_text=0.1,
+        contrast_ths=0.01,
+        adjust_contrast=0.9,
+    )
+
+    best_x_conf: dict[int, float] = {}
+    best_any_conf: dict[int, float] = {}
+    for owner, result in zip(variant_owner, variant_results):
+        text = result.text.strip().lower()
+        if text and result.confidence > best_any_conf.get(owner, 0.0):
+            best_any_conf[owner] = result.confidence
+        if text == "x" and result.confidence > best_x_conf.get(owner, 0.0):
+            best_x_conf[owner] = result.confidence
+
+    final: list[CellOcrResult] = []
+    for row_idx in range(len(crops)):
+        if row_idx in best_x_conf:
+            final.append(CellOcrResult(text="X", confidence=best_x_conf[row_idx]))
+        else:
+            # Không detect được X ở biến thể nào — rỗng, confidence lấy từ
+            # bằng chứng "không phải X" mạnh nhất (nếu có) để không luôn là 0.
+            final.append(CellOcrResult(text="", confidence=best_any_conf.get(row_idx, 0.0)))
+    return final
+
+
+# ---- Cột nhiều dòng, cần tiếng Việt có dấu: Họ và tên, Thường trú/Tạm trú/Nơi ở hiện tại ----
+def _group_boxes_into_lines(
+    boxes: list[tuple[int, int, int, int]], cell_height: int, y_tolerance_ratio: float = 0.15
+) -> list[tuple[int, int, int, int]]:
+    """
+        Gộp các box cùng 1 dòng (theo tâm Y gần nhau), sắp xếp top-to-bottom.
+
+        boxes: list (x1, x2, y1, y2). Trả về 1 box hợp nhất mỗi dòng (bao toàn bộ
+        các box được gộp), sắp theo thứ tự đọc từ trên xuống.
+    """
+    if not boxes:
+        return []
+
+    tol = cell_height * y_tolerance_ratio
+    items = sorted(boxes, key=lambda b: (b[2] + b[3]) / 2)  # sort theo tâm Y
+
+    lines: list[list[tuple[int, int, int, int]]] = []
+    for box in items:
+        cy = (box[2] + box[3]) / 2
+        placed = False
+        for line in lines:
+            line_cy = sum((b[2] + b[3]) / 2 for b in line) / len(line)
+            if abs(cy - line_cy) <= tol:
+                line.append(box)
+                placed = True
+                break
+        if not placed:
+            lines.append([box])
+
+    merged = []
+    for line in lines:
+        x1 = min(b[0] for b in line)
+        x2 = max(b[1] for b in line)
+        y1 = min(b[2] for b in line)
+        y2 = max(b[3] for b in line)
+        merged.append((x1, x2, y1, y2))
+    return merged
+
+
+def read_multiline_vietnamese_column(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    row_indices: list[int],
+    x1: int,
+    x2: int,
+    pad: int = 10,
+) -> list[CellOcrResult]:
+    """
+        OCR 1 cột có thể nhiều dòng/ô (Tên, Địa chỉ) bằng pipeline 2 tầng:
+
+        1. batch_detect_lines() — detect bbox trên TOÀN BỘ ô của cột trong 1 batch.
+        2. Gộp bbox theo dòng (_group_boxes_into_lines), crop từng dòng.
+        3. Dồn TẤT CẢ dòng của TẤT CẢ hàng trong cột vào 1 list duy nhất, gọi
+        batch_read_vietnamese MỘT LẦN cho cả cột — batch thật ở quy mô cột,
+        không phải batch theo từng ô riêng.
+        4. Ghép lại text theo đúng hàng, nối các dòng bằng dấu cách.
+
+        Fallback: nếu 1 ô không detect được bbox nào, dùng nguyên cả ô làm 1 dòng
+        (giống bản gốc — trường hợp EasyOCR không detect được gì).
+    """
+    crops_rgb = [
+        _crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1, x2, pad=pad)
+        for i in row_indices
+    ]
+    if not crops_rgb:
+        return []
+
+    crops_bgr = [_to_bgr(c) for c in crops_rgb]
+    boxes_per_cell = engine.batch_detect_lines(crops_bgr)
+
+    # Với mỗi ô: gộp bbox thành dòng, tính vùng crop dòng (PIL) để đưa vào VietOCR.
+    line_images: list[Image.Image] = []
+    line_owner: list[int] = []  # chỉ số ô (trong crops_rgb) mà mỗi dòng thuộc về
+
+    for cell_idx, (cell_rgb, boxes) in enumerate(zip(crops_rgb, boxes_per_cell)):
+        cell_h = cell_rgb.shape[0]
+        lines = _group_boxes_into_lines(boxes, cell_h)
+        if not lines:
+            line_images.append(Image.fromarray(cell_rgb))
+            line_owner.append(cell_idx)
+            continue
+        for (lx1, lx2, ly1, ly2) in lines:
+            line_crop = _crop(cell_rgb, ly1, ly2, lx1, lx2, pad=2)
+            if line_crop.size == 0:
+                continue
+            line_images.append(Image.fromarray(line_crop))
+            line_owner.append(cell_idx)
+
+    if engine.viet_predictor is None:
+        # VietOCR không khởi động được (lỗi model/cache) — fallback sang
+        # EasyOCR thường trên NGUYÊN CẢ Ô (không tách dòng, vì tách dòng chỉ
+        # có ý nghĩa khi ghép với VietOCR đọc từng dòng riêng). Không có
+        # fallback này thì cột Tên/Địa chỉ sẽ RỖNG HOÀN TOÀN khi VietOCR lỗi
+        # — đã xác nhận thực nghiệm đây là lỗ hổng thật, không phải giả định.
+        return engine.batch_read_generic(crops_bgr, allowlist=None)
+
+    line_results = engine.batch_read_vietnamese(line_images)
+
+    # Gộp kết quả các dòng lại theo từng ô, giữ confidence thấp nhất trong ô.
+    per_cell_texts: list[list[str]] = [[] for _ in crops_rgb]
+    per_cell_confs: list[list[float]] = [[] for _ in crops_rgb]
+    for owner, result in zip(line_owner, line_results):
+        per_cell_texts[owner].append(result.text)
+        per_cell_confs[owner].append(result.confidence)
+
+    final: list[CellOcrResult] = []
+    for texts, confs in zip(per_cell_texts, per_cell_confs):
+        if not texts:
+            final.append(CellOcrResult(text="", confidence=0.0))
+            continue
+        final.append(CellOcrResult(text=" ".join(t for t in texts if t), confidence=min(confs)))
+    return final
+
+
+def read_name_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    x1, x2 = col_boundaries[1], col_boundaries[2]
+    return read_multiline_vietnamese_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, pad=6)
+
+
+def read_address_columns(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries):
+    """
+        3 cột địa chỉ (Thường trú, Tạm trú, Nơi ở hiện tại) — trả về list 3 phần tử,
+        mỗi phần tử là list[CellOcrResult] theo row_indices."""
+    results = []
+    for ci in (7, 8, 9):
+        x1, x2 = col_boundaries[ci], col_boundaries[ci + 1]
+        results.append(
+            read_multiline_vietnamese_column(engine, img_np_rgb, row_boundaries, row_indices, x1, x2, pad=12)
+        )
+    return results
+
+
+# ---- Gộp toàn bộ cột thành list[RowCells] cho 1 trang ----
+def _apply_clean(results: list[CellOcrResult], clean_fn) -> list[CellOcrResult]:
+    """Áp dụng 1 hàm clean_* (text_cleaning.py) lên text của mỗi CellOcrResult,
+    giữ nguyên confidence — cleaning không thay đổi độ tin cậy OCR gốc."""
+    cleaned = []
+    for r in results:
+        try:
+            new_text = clean_fn(r.text)
+        except Exception:
+            new_text = r.text  # cleaning lỗi trên input bất thường → giữ nguyên, không sập pipeline
+        cleaned.append(CellOcrResult(text=new_text, confidence=r.confidence))
+    return cleaned
+
+
+def _clean_name_vietocr(text: str) -> str:
+    return clean_name(text, vietocr_mode=True)
+
+
+_FEMALE_MARKERS = {"THỊ", "THI"}
+_MALE_MARKERS = {
+    "VĂN", "VAN", "HỮU", "HUU", "ĐỨC", "DUC", "HOÀNG", "HOANG",
+    "MINH", "QUỐC", "QUOC", "ANH", "HÙNG", "HUNG", "TUẤN", "TUAN",
+    "TRUNG", "LONG", "KHOA", "PHÚC", "PHUC", "THÀNH", "THANH",
+}
+
+
+def _resolve_gender_conflict(
+    name: list[CellOcrResult], nam: list[CellOcrResult], nu: list[CellOcrResult]
+) -> tuple[list[CellOcrResult], list[CellOcrResult]]:
+    """Xử lý trường hợp CẢ HAI cột Nam/Nữ đều detect ra 'X' (không thể đúng
+    cả hai cùng lúc) — dùng từ đệm trong tên để quyết định giữ cột nào, xoá
+    cột còn lại. Port đúng logic bản gốc (process_page_col): "THỊ" → nữ,
+    các từ đệm nam phổ biến (VĂN/HỮU/ĐỨC/HOÀNG...) → nam, mặc định giữ Nam
+    nếu không xác định được (giống bản gốc: else nhánh xoá Nữ).
+
+    Không xử lý trường hợp CẢ HAI đều rỗng (không suy đoán giới tính khi
+    không có bằng chứng — khác bản gốc có đoán từ tên cả khi rỗng, cố tình
+    bỏ qua phần đó để không tự chế dữ liệu không có căn cứ OCR).
+    """
+    new_nam = list(nam)
+    new_nu = list(nu)
+    for i in range(len(name)):
+        if new_nam[i].text != "X" or new_nu[i].text != "X":
+            continue  # không xung đột, giữ nguyên
+        tokens = name[i].text.upper().split()
+        is_female = any(t in _FEMALE_MARKERS for t in tokens)
+        is_male = any(t in _MALE_MARKERS for t in tokens)
+        if is_female and not is_male:
+            new_nam[i] = CellOcrResult(text="", confidence=new_nam[i].confidence)
+        else:
+            new_nu[i] = CellOcrResult(text="", confidence=new_nu[i].confidence)
+    return new_nam, new_nu
+
+
+def _flag_suspicious_date(cell: CellOcrResult) -> CellOcrResult:
+    """Hạ confidence xuống dưới ngưỡng cảnh báo nếu ngày có DẠNG NGHI VẤN,
+    dù OCR tự tin (confidence cao) — trường hợp cụ thể: ngày chỉ 1 chữ số
+    (VD '6/08/1980'). Biểu mẫu gốc luôn in ngày/tháng 2 chữ số (có số 0 đệm),
+    nên ngày 1 chữ số hầu như luôn là dấu hiệu OCR làm rớt mất 1 số ở đầu
+    (số '0' đệm hoặc số '1' của ngày 1x) — không tự "đoán" số bị mất (đúng
+    nguyên tắc không đoán mù), chỉ hạ confidence để người xem tự kiểm tra lại
+    bằng ảnh gốc. clean_date()/_fix_date_parts() không tự sửa được trường hợp
+    này (chỉ xử lý được ngày/năm dư ra 3 chữ số, không phải thiếu 1 chữ số).
+    """
+    if not cell.text:
+        return cell
+    parts = cell.text.split("/")
+    if len(parts) == 3 and len(parts[0]) == 1:
+        return CellOcrResult(text=cell.text, confidence=min(cell.confidence, 0.30))
+    return cell
+
+
+def read_page(
+    engine: OcrEngine,
+    img_pil,
+    row_boundaries: list[int],
+    col_boundaries: list[int],
+    region: dict | None = None,
+) -> list[RowCells]:
+    """
+        Đọc toàn bộ 14 cột cho 1 trang, mỗi cột 1 batch call (không OCR từng ô),
+        rồi áp dụng text_cleaning.py (rule tổng quát, không địa danh) lên từng cột.
+
+        region: dict đã load qua region_config.load_region() — nếu có, hoàn
+        thiện địa danh cắt cụt trong 3 cột địa chỉ (Thường trú/Tạm trú/Nơi ở
+        hiện tại) qua region_config.complete_address(). None → bỏ qua bước
+        này (giữ nguyên hành vi trước Giai đoạn 3, không bắt buộc phải có).
+
+        Trả về list[RowCells] CHỈ gồm các hàng đã xác định là dữ liệu thật (đã lọc
+        bằng find_data_row_indices) — không trả header/rác.
+    """
+    img_np_rgb = np.array(img_pil)
+
+    row_indices = find_data_row_indices(engine, img_np_rgb, row_boundaries, col_boundaries)
+    return read_page_given_row_indices(
+        engine, img_np_rgb, row_boundaries, col_boundaries, row_indices, region
+    )
+
+
+def read_page_given_row_indices(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    col_boundaries: list[int],
+    row_indices: list[int],
+    region: dict | None = None,
+) -> list[RowCells]:
+    """Phần lõi của read_page(), tách riêng để tái dùng row_indices đã tính
+    sẵn (VD result_store.py cần row_indices để tính bbox mà không OCR lại)."""
+    if not row_indices:
+        return []
+
+    stt = read_stt_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+    name = read_name_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+    date = read_date_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+    nam = read_checkbox_column(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[3], col_boundaries[4]
+    )
+    nu = read_checkbox_column(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[4], col_boundaries[5]
+    )
+    cccd = read_cccd_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+    ethnic = read_ethnic_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+    thuong_tru, tam_tru, hien_tai = read_address_columns(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries
+    )
+    dbqh = read_checkbox_column(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[10], col_boundaries[11]
+    )
+    tinh = read_checkbox_column(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[11], col_boundaries[12]
+    )
+    xa = read_checkbox_column(
+        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[12], col_boundaries[13]
+    )
+    ghi_chu = read_ghichu_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
+
+    # ---- Cleaning tổng quát (text_cleaning.py) — không đụng địa danh ----
+    name = _apply_clean(name, _clean_name_vietocr)
+    date = _apply_clean(date, clean_date)
+    date = [_flag_suspicious_date(c) for c in date]
+    nam = _apply_clean(nam, clean_checkbox)
+    nu = _apply_clean(nu, clean_checkbox)
+    nam, nu = _resolve_gender_conflict(name, nam, nu)
+    cccd = _apply_clean(cccd, lambda t: normalize_cccd_pattern(clean_cccd(t)))
+    ethnic = _apply_clean(ethnic, clean_ethnic)
+    # Địa chỉ: cleanup tổng quát trước (xoá rác đầu chuỗi), sau đó hoàn thiện
+    # địa danh theo region config nếu có (Giai đoạn 3) — KP/Ấp phức tạp vẫn
+    # để lại cho address_cluster.py (chưa xây), chỉ hoàn thiện Tỉnh/Phường.
+    thuong_tru = _apply_clean(thuong_tru, clean_text)
+    tam_tru = _apply_clean(tam_tru, clean_text)
+    hien_tai = _apply_clean(hien_tai, clean_text)
+    if region is not None:
+        from core.region_config import complete_address
+
+        thuong_tru = _apply_clean(thuong_tru, lambda t: complete_address(t, region))
+        tam_tru = _apply_clean(tam_tru, lambda t: complete_address(t, region))
+        hien_tai = _apply_clean(hien_tai, lambda t: complete_address(t, region))
+    dbqh = _apply_clean(dbqh, clean_checkbox)
+    tinh = _apply_clean(tinh, clean_checkbox)
+    xa = _apply_clean(xa, clean_checkbox)
+    ghi_chu = _apply_clean(ghi_chu, clean_ghi_chu)
+
+    rows: list[RowCells] = []
+    for i in range(len(row_indices)):
+        cells = [
+            stt[i], name[i], date[i], nam[i], nu[i], cccd[i], ethnic[i],
+            thuong_tru[i], tam_tru[i], hien_tai[i], dbqh[i], tinh[i], xa[i], ghi_chu[i],
+        ]
+        rows.append(RowCells(cells=cells))
+    return rows

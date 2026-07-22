@@ -10,6 +10,9 @@ __pycache__/
 # Dữ liệu cử tri là PII — không commit output thật
 KHUVUC*.xlsx
 *_CHECKPOINT.json
+_job_*/
+tests/_job_*/
+tests/_manual_check_output/
 
 # OS
 .DS_Store

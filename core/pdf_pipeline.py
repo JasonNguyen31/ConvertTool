@@ -177,3 +177,97 @@ def compute_page_layout(
     row_boundaries.append(img_height)
 
     return row_boundaries, col_boundaries, col_src
+
+
+# ---------------------------------------------------------------------------
+# Multiprocessing theo trang (Giai đoạn 2)
+# ---------------------------------------------------------------------------
+# multiprocessing, KHÔNG phải threading — EasyOCR/VietOCR (PyTorch) là
+# CPU-bound và bị GIL chặn khi dùng thread, xem artifact/roadmap.
+#
+# LƯU Ý QUAN TRỌNG (khác giả định gốc, đã đo thực tế): roadmap gốc giả định
+# môi trường CPU, nơi nhiều tiến trình song song ăn CPU core riêng biệt nên
+# tăng tốc gần tuyến tính (~3-3.5x với 4 tiến trình). Trên máy có GPU
+# (mps/cuda), mỗi tiến trình con tự nạp 1 bản model riêng và TRANH CHẤP CÙNG
+# 1 GPU — benchmark thật trên KVBH.pdf (11 trang, Apple Silicon/mps):
+#   1 tiến trình (tuần tự): 253.0s (mốc)
+#   2 tiến trình:            221.8s — tăng tốc 1.14x
+#   4 tiến trình:            184.5s — tăng tốc 1.37x
+# Vẫn có lợi, nhưng thấp hơn nhiều so với kỳ vọng gốc. Với PDF nhiều trang
+# hơn, overhead nạp model mỗi tiến trình (~5-15s/tiến trình) sẽ pha loãng
+# hơn, tỷ lệ tăng tốc có thể tốt hơn — nhưng chưa đo, không suy đoán thêm.
+# Trên máy CPU-only, tỷ lệ tăng tốc dự kiến gần với roadmap gốc hơn.
+
+import multiprocessing
+from typing import Any
+
+_worker_engine: Any = None  # global riêng của từng tiến trình con
+
+
+def _init_worker() -> None:
+    """Chạy 1 lần khi mỗi tiến trình con khởi động — nạp OcrEngine 1 lần duy
+    nhất cho tiến trình đó, dùng lại cho mọi trang được giao (không nạp lại
+    model mỗi trang)."""
+    global _worker_engine
+    from core.ocr_engine import OcrEngine  # import trễ — tránh vòng phụ thuộc ở top-level
+
+    _worker_engine = OcrEngine()
+
+
+def _process_one_page(task: tuple) -> dict:
+    """Chạy trong tiến trình con: OCR toàn bộ 1 trang bằng OcrEngine đã nạp
+    sẵn của tiến trình đó (qua _init_worker). Trả về dict đủ thông tin để
+    tiến trình chính ghi result_store.py mà không cần OCR lại."""
+    from core.cell_readers import find_data_row_indices, read_page_given_row_indices
+
+    img_pil, row_boundaries, col_boundaries, page_num, region = task
+    img_np_rgb = np.array(img_pil)
+
+    row_indices = find_data_row_indices(_worker_engine, img_np_rgb, row_boundaries, col_boundaries)
+    rows = read_page_given_row_indices(
+        _worker_engine, img_np_rgb, row_boundaries, col_boundaries, row_indices, region
+    )
+    return {
+        "page_num": page_num,
+        "rows": rows,
+        "row_indices": row_indices,
+        "row_boundaries": row_boundaries,
+        "col_boundaries": col_boundaries,
+    }
+
+
+def process_pdf_parallel(
+    pdf_path: str,
+    poppler_path: str | None = None,
+    num_workers: int = 4,
+    region: dict | None = None,
+) -> list[dict]:
+    """Pipeline đầy đủ: PDF → ảnh → dò cấu trúc bảng (tuần tự, rẻ) → OCR mỗi
+    trang song song bằng multiprocessing.Pool.
+
+    region: dict đã load qua region_config.load_region(), hoặc None — truyền
+    xuống mỗi tiến trình con để hoàn thiện địa danh (Giai đoạn 3).
+
+    Trả về list[dict] — mỗi dict là kết quả 1 trang (page_num, rows,
+    row_indices, row_boundaries, col_boundaries), ĐÚNG THỨ TỰ trang dù xử lý
+    song song (sort theo page_num sau khi Pool trả kết quả). Dùng dict thay
+    vì chỉ list[RowCells] để đủ dữ liệu hình học cho result_store.py ghi bbox
+    mà không phải OCR lại.
+    """
+    images = convert_pdf_to_images(pdf_path, poppler_path)
+    col_global, all_lines_per_page = prescan_column_structure(images)
+
+    tasks = []
+    for page_num, img in enumerate(images, start=1):
+        y_lines, x_lines = all_lines_per_page[page_num - 1]
+        img_h = img.size[1]
+        row_boundaries, col_boundaries, _ = compute_page_layout(
+            y_lines, x_lines, col_global, img_h, page_num
+        )
+        tasks.append((img, row_boundaries, col_boundaries, page_num, region))
+
+    with multiprocessing.Pool(processes=num_workers, initializer=_init_worker) as pool:
+        page_results = pool.map(_process_one_page, tasks)
+
+    page_results.sort(key=lambda r: r["page_num"])
+    return page_results

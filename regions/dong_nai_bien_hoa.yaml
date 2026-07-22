@@ -1,0 +1,7 @@
+name: dong_nai_bien_hoa
+province: Đồng Nai
+ward_type: Phường
+ward: Biên Hòa
+sub_units:
+- type: KP
+  name: Bửu Hòa 3
