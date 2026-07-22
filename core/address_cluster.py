@@ -42,11 +42,32 @@ def _norm_addr(s: str) -> str:
     return re.sub(r"\s+", " ", _viet_base(s)).strip().upper()
 
 
+_WARD_PROVINCE_MARKER_RE = re.compile(r"\b(?:PHUONG|XA|TINH)\b")
+
+
+def _addr_core(norm_addr: str) -> str:
+    """Phần "lõi" địa chỉ (số nhà, Tổ, KP/Ấp...) dùng để so khớp mờ khi
+    cluster — cắt bỏ đoạn Phường/Xã/Tỉnh trở về sau.
+
+    Trong 1 lần chạy, mọi địa chỉ đều thuộc CÙNG 1 khu vực nên đoạn này lẽ ra
+    luôn giống hệt nhau, không giúp phân biệt 2 địa chỉ thật khác nhau. Nếu
+    OCR đọc SÓT HẲN đoạn này ở 1 vài dòng (khác với bị cắt cụt ở cuối — case
+    đó region_config.complete_address() đã xử lý), giữ nó lại trong phép so
+    khớp sẽ làm giảm oan độ tương đồng giữa 2 địa chỉ thực chất là một (đã
+    xác nhận thực tế: "...KP Bửu Hòa 3, Tỉnh Đồng Nai" so với "...KP Bửu Hòa
+    3, Phường Biên Hòa, Tỉnh Đồng Nai" — cùng 1 địa chỉ nhưng ratio tụt dưới
+    ngưỡng chỉ vì thiếu cụm "Phường Biên Hòa,")."""
+    m = _WARD_PROVINCE_MARKER_RE.search(norm_addr)
+    return norm_addr[: m.start()].strip() if m else norm_addr
+
+
 def _extract_house_num(text: str) -> str:
-    """Trích số nhà ở đầu địa chỉ. VD: 'SỐ 92, Tổ 10...' → '92'. '' nếu không có."""
+    """Trích số nhà ở đầu địa chỉ. VD: 'Số nhà 92, Tổ 10...' → '92', 'K2/13H,
+    Kp3...' → 'K2/13H' (cho phép 1 chữ cái đứng trước số, VD "K" trong "Khu").
+    '' nếu không có."""
     t = text.strip()
-    t = re.sub(r"^S[Ôố]\s+", "", t, flags=re.IGNORECASE)
-    m = re.match(r"^(\d[A-Za-z0-9/]*)", t)
+    t = re.sub(r"^S[Ôố]\s*(?:nh[àa])?\s*", "", t, flags=re.IGNORECASE)
+    m = re.match(r"^([A-Za-z]?\d[A-Za-z0-9/]*)", t)
     return m.group(1) if m else ""
 
 
@@ -58,20 +79,25 @@ def _addr_special_prefix(text: str) -> str:
 
 
 def _addr_admin_type(text: str) -> str:
-    """Trả 'AP' nếu có 'Ấp', 'KP' nếu có 'KP'/'Khu phố', '' nếu không rõ."""
+    """Trả 'AP' nếu có 'Ấp', 'KP' nếu có 'KP'/'Khu phố', '' nếu không rõ.
+
+    Dùng lookahead thay vì \\b ở cuối "KP"/"AP" — "Kp3" (viết liền, không cách
+    trước số) không có ranh giới từ giữa "P" và "3" (cả 2 đều là ký tự
+    chữ/số), nên \\bKP\\b sẽ KHÔNG khớp dù "Kp3" và "KP 3" cùng nghĩa."""
     b = _viet_base(text).upper()
-    if re.search(r"\bAP\b", b):
+    if re.search(r"\bAP(?![A-Z])", b):
         return "AP"
-    if re.search(r"\bKP\b", b):
+    if re.search(r"\bKP(?![A-Z])", b):
         return "KP"
     return ""
 
 
 def _extract_admin_unit_num(text: str) -> str:
     """Trích số thứ tự KP/Ấp. Chỉ khớp khi tên đơn vị kết thúc bằng số, VD
-    'KP 3'. VD 'KP Bửu Hòa 3' → khớp '3' (số ở cuối trước dấu phẩy/hết chuỗi)."""
+    'KP 3' hoặc 'Kp3'. VD 'KP Bửu Hòa 3' → khớp '3' (số ở cuối trước dấu
+    phẩy/hết chuỗi)."""
     b = _viet_base(text).upper()
-    m = re.search(r"\b(?:KP|AP)\b[^,]*?(\d+)(?:\s*,|\s*$)", b)
+    m = re.search(r"\b(?:KP|AP)(?![A-Z])[^,]*?(\d+)(?:\s*,|\s*$)", b)
     return m.group(1) if m else ""
 
 
@@ -119,6 +145,7 @@ def build_address_clusters(
 
         for addr in group:
             norm_addr = _norm_addr(addr)
+            core_addr = _addr_core(norm_addr)
             hn_addr = _extract_house_num(addr)
             at_addr = _addr_admin_type(addr)
             au_addr = _extract_admin_unit_num(addr)
@@ -142,7 +169,7 @@ def build_address_clusters(
                     continue
                 if sp_addr != cl.get("special_prefix", ""):
                     continue
-                ratio = difflib.SequenceMatcher(None, norm_addr, cl["repr_norm"]).ratio()
+                ratio = difflib.SequenceMatcher(None, core_addr, cl["repr_core"]).ratio()
                 if ratio > best_ratio:
                     best_ratio = ratio
                     best_cluster = cl
@@ -153,6 +180,7 @@ def build_address_clusters(
                 clusters.append(
                     {
                         "repr_norm": norm_addr,
+                        "repr_core": core_addr,
                         "house_num": hn_addr,
                         "admin_type": at_addr,
                         "admin_unit_num": au_addr,
@@ -178,6 +206,7 @@ def apply_address_clusters(text: str, cluster_map: dict[str, str], threshold: fl
     norm = _norm_addr(text)
     if norm in cluster_map:
         return cluster_map[norm]
+    core = _addr_core(norm)
 
     to_num = _extract_to_num(text)
     hn_text = _extract_house_num(text)
@@ -203,7 +232,7 @@ def apply_address_clusters(text: str, cluster_map: dict[str, str], threshold: fl
             continue
         if sp_text != _addr_special_prefix(canonical):
             continue
-        ratio = difflib.SequenceMatcher(None, norm, key).ratio()
+        ratio = difflib.SequenceMatcher(None, core, _addr_core(key)).ratio()
         if ratio > best_ratio:
             best_ratio = ratio
             best_key = key

@@ -26,6 +26,34 @@ _VIET_TONES_SET = set(_VIET_DIACRITICS)
 
 _JUNK_PREFIX = re.compile(r"^[\[\(/|;.\s]+")
 
+# Từ khoá đơn vị hành chính cấp thôn/xóm — dùng chung trên cả nước (không
+# phải tên riêng địa phương), đánh dấu điểm bắt đầu chắc chắn của địa chỉ
+# thật để nhận diện rác đứng trước nó.
+_ADDR_MARKER_WORDS = r"(?:Tổ|Ấp|Thôn|Xóm|Khu\s*phố|KP)\b"
+
+# Các từ/cụm rác lặp lại ở đầu ô địa chỉ 3 cột Thường trú/Tạm trú/Nơi ở hiện
+# tại — nghi là watermark/dấu mộc mờ trên bản scan (dạng "-ginal", "Nai")
+# bị OCR cố đọc thành chữ mỗi lần thay vì nhận ra là nhiễu nền.
+_ADDR_JUNK_WORDS = r"(?:dong\s*nai|nai|name\.?|mang\s*n[aă]m|vi+e?\s*nai|[a-z]*ginal|congnal|pung\s*nai)\b\.?"
+
+# Số/token đứng đầu (VD "170115", "2019", "0)") chỉ coi là rác nếu ngay sau
+# nó là 1 từ rác đã biết hoặc 1 từ khoá địa chỉ — số nhà thật luôn theo sau
+# bởi dấu phẩy hoặc ký tự khác (VD "172/12V,"), không khớp điều kiện này nên
+# không bị xoá nhầm.
+_LEADING_DIGIT_BEFORE_JUNK_OR_MARKER = re.compile(
+    rf"^\d{{1,8}}\)?\s*(?=(?:{_ADDR_JUNK_WORDS}|{_ADDR_MARKER_WORDS}))",
+    re.IGNORECASE,
+)
+_ADDR_JUNK_WORD_PREFIX = re.compile(rf"^{_ADDR_JUNK_WORDS}\s*", re.IGNORECASE)
+
+# Địa chỉ thật trong biểu mẫu này luôn có cấu trúc nhiều đoạn ngăn cách bởi
+# dấu phẩy (VD "..., KP..., Phường..., Tỉnh..."). Một ô sau khi làm sạch mà
+# không còn dấu phẩy VÀ không chứa từ khoá địa chỉ nào — chỉ còn 1 cụm từ
+# trơ trọi — hầu như luôn là ô THẬT SỰ TRỐNG mà OCR bịa chữ từ watermark/vệt
+# mực mờ trên bản scan (VD "2019 N81"), không phải rác đứng trước dữ liệu
+# thật. Coi là rỗng thay vì giữ lại cụm từ vô nghĩa đó.
+_HAS_ADDR_MARKER = re.compile(_ADDR_MARKER_WORDS, re.IGNORECASE)
+
 
 def _viet_base(s: str) -> str:
     """Chuyển về dạng không dấu, uppercase. VD: NGUYỄN → NGUYEN."""
@@ -34,9 +62,26 @@ def _viet_base(s: str) -> str:
 
 
 def clean_text(text: str) -> str:
-    """Xoá ký tự rác ở đầu chuỗi do OCR đọc nhầm đường kẻ bảng."""
+    """
+    Xoá ký tự/từ rác ở đầu chuỗi địa chỉ do OCR đọc nhầm đường kẻ bảng hoặc
+    watermark mờ trên bản scan. Bóc dần từng lớp rác (số lẻ, từ rác đã biết)
+    cho tới khi gặp phần địa chỉ thật hoặc hết chuỗi; nếu kết quả cuối không
+    còn dấu hiệu gì của 1 địa chỉ thật, trả về rỗng thay vì giữ rác lại.
+    """
     text = _JUNK_PREFIX.sub("", text.strip())
     text = re.sub(r"^[^a-zA-Z0-9À-ɏḀ-ỿ]+", "", text)
+    text = text.strip()
+
+    for _ in range(3):
+        stripped = _LEADING_DIGIT_BEFORE_JUNK_OR_MARKER.sub("", text)
+        stripped = _ADDR_JUNK_WORD_PREFIX.sub("", stripped)
+        if stripped == text:
+            break
+        text = stripped.strip()
+
+    if text and "," not in text and not _HAS_ADDR_MARKER.search(text):
+        return ""
+
     return text.strip()
 
 

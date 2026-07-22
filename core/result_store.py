@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from core.cell_readers import RowCells
-from core.confidence import DEFAULT_LOW_CONFIDENCE_THRESHOLD, score_row
+from core.confidence import RED_THRESHOLD, YELLOW_THRESHOLD, score_row
 
 
 def build_page_result(
@@ -23,7 +23,8 @@ def build_page_result(
     row_indices: list[int],
     row_boundaries: list[int],
     col_boundaries: list[int],
-    threshold: float = DEFAULT_LOW_CONFIDENCE_THRESHOLD,
+    red_threshold: float = RED_THRESHOLD,
+    yellow_threshold: float = YELLOW_THRESHOLD,
 ) -> dict[str, Any]:
     """Gộp rows (đã OCR + clean) với row_indices/row_boundaries/col_boundaries
     (hình học từ pdf_pipeline.py) thành 1 dict JSON-serializable.
@@ -35,7 +36,7 @@ def build_page_result(
     page_rows = []
     for row, row_idx in zip(rows, row_indices):
         y1, y2 = row_boundaries[row_idx], row_boundaries[row_idx + 1]
-        row_conf = score_row(row, threshold)
+        row_conf = score_row(row, red_threshold, yellow_threshold)
         cells_out = []
         for col, cell in enumerate(row.cells):
             x1, x2 = col_boundaries[col], col_boundaries[col + 1]
@@ -44,7 +45,7 @@ def build_page_result(
                     "col": col,
                     "text": cell.text,
                     "confidence": cell.confidence,
-                    "is_low_confidence": col in row_conf.low_confidence_cols,
+                    "alert": row_conf.cells[col].alert,  # "ok" | "yellow" | "red"
                     "manually_corrected": False,  # dành cho Giai đoạn 5 (web sửa tay)
                     "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
                 }
