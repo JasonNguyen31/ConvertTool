@@ -364,6 +364,71 @@ def read_checkbox_column(
     return final
 
 
+def read_checkbox_columns(
+    engine: OcrEngine,
+    img_np_rgb: np.ndarray,
+    row_boundaries: list[int],
+    row_indices: list[int],
+    col_ranges: list[tuple[int, int]],
+) -> list[list[CellOcrResult]]:
+    """
+    Như read_checkbox_column(), nhưng OCR NHIỀU cột checkbox cùng lúc bằng
+    ĐÚNG 1 lệnh batch_read_generic (thay vì 1 lệnh riêng mỗi cột) — 5 cột
+    checkbox/trang (Nam, Nữ, ĐBQH, Tỉnh, Xã) trước đây gọi model 5 lần riêng,
+    mỗi lần chỉ vài chục ảnh; gộp lại giảm số lần gọi model, giữ nguyên logic
+    vote theo biến thể/độ tin cậy của read_checkbox_column().
+
+    Trả về list theo thứ tự col_ranges, mỗi phần tử là list[CellOcrResult]
+    theo thứ tự row_indices.
+    """
+    n_cols = len(col_ranges)
+    n_rows = len(row_indices)
+
+    variant_images: list[np.ndarray] = []
+    variant_owner: list[tuple[int, int]] = []  # (chỉ số cột, chỉ số hàng trong row_indices)
+    for col_idx, (x1, x2) in enumerate(col_ranges):
+        for row_pos, i in enumerate(row_indices):
+            crop = _to_bgr(_crop(img_np_rgb, row_boundaries[i], row_boundaries[i + 1], x1, x2, pad=8))
+            if crop.size == 0 or min(crop.shape[:2]) < 2:
+                continue
+            for variant in _checkbox_variants(crop):
+                variant_images.append(variant)
+                variant_owner.append((col_idx, row_pos))
+
+    if not variant_images:
+        return [[CellOcrResult(text="", confidence=0.0) for _ in range(n_rows)] for _ in range(n_cols)]
+
+    variant_results = engine.batch_read_generic(
+        variant_images,
+        allowlist=_CHECKBOX_ALLOWLIST,
+        text_threshold=0.2,
+        low_text=0.1,
+        contrast_ths=0.01,
+        adjust_contrast=0.9,
+    )
+
+    best_x_conf: dict[tuple[int, int], float] = {}
+    best_any_conf: dict[tuple[int, int], float] = {}
+    for owner, result in zip(variant_owner, variant_results):
+        text = result.text.strip().lower()
+        if text and result.confidence > best_any_conf.get(owner, 0.0):
+            best_any_conf[owner] = result.confidence
+        if text == "x" and result.confidence > best_x_conf.get(owner, 0.0):
+            best_x_conf[owner] = result.confidence
+
+    final: list[list[CellOcrResult]] = []
+    for col_idx in range(n_cols):
+        col_results = []
+        for row_pos in range(n_rows):
+            key = (col_idx, row_pos)
+            if key in best_x_conf:
+                col_results.append(CellOcrResult(text="X", confidence=best_x_conf[key]))
+            else:
+                col_results.append(CellOcrResult(text="", confidence=best_any_conf.get(key, 0.0)))
+        final.append(col_results)
+    return final
+
+
 # ---- Cột nhiều dòng, cần tiếng Việt có dấu: Họ và tên, Thường trú/Tạm trú/Nơi ở hiện tại ----
 def _group_boxes_into_lines(
     boxes: list[tuple[int, int, int, int]], cell_height: int, y_tolerance_ratio: float = 0.15
@@ -625,14 +690,6 @@ def read_page_given_row_indices(
     _mark("Tên")
     date = read_date_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
     _mark("Ngày sinh")
-    nam = read_checkbox_column(
-        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[3], col_boundaries[4]
-    )
-    _mark("Nam")
-    nu = read_checkbox_column(
-        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[4], col_boundaries[5]
-    )
-    _mark("Nữ")
     cccd = read_cccd_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
     _mark("CCCD")
     ethnic = read_ethnic_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
@@ -641,18 +698,23 @@ def read_page_given_row_indices(
         engine, img_np_rgb, row_boundaries, row_indices, col_boundaries
     )
     _mark("Địa chỉ (Thường trú/Tạm trú/Nơi ở hiện tại)")
-    dbqh = read_checkbox_column(
-        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[10], col_boundaries[11]
+    # 5 cột checkbox (Nam, Nữ, ĐBQH, Tỉnh, Xã) gộp thành 1 lệnh batch OCR duy
+    # nhất thay vì 5 lệnh riêng — mỗi lệnh gọi model là 1 lần nạp lại batch
+    # qua detector, gộp lại giảm đáng kể số lần gọi model/trang.
+    nam, nu, dbqh, tinh, xa = read_checkbox_columns(
+        engine,
+        img_np_rgb,
+        row_boundaries,
+        row_indices,
+        [
+            (col_boundaries[3], col_boundaries[4]),
+            (col_boundaries[4], col_boundaries[5]),
+            (col_boundaries[10], col_boundaries[11]),
+            (col_boundaries[11], col_boundaries[12]),
+            (col_boundaries[12], col_boundaries[13]),
+        ],
     )
-    _mark("Bầu cử ĐBQH")
-    tinh = read_checkbox_column(
-        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[11], col_boundaries[12]
-    )
-    _mark("Tỉnh/TP")
-    xa = read_checkbox_column(
-        engine, img_np_rgb, row_boundaries, row_indices, col_boundaries[12], col_boundaries[13]
-    )
-    _mark("Xã/Phường")
+    _mark("Checkbox (Nam/Nữ/ĐBQH/Tỉnh/Xã)")
     ghi_chu = read_ghichu_column(engine, img_np_rgb, row_boundaries, row_indices, col_boundaries)
     _mark("Ghi chú")
 

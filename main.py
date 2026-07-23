@@ -5,14 +5,20 @@
     (core/) với web review UI (Giai đoạn 5, chưa xây). Không trùng lặp logic
     nghiệp vụ giữa 2 đường.
 
-    Chạy TUẦN TỰ, 1 tiến trình duy nhất (core/ocr_pipeline.py) — KHÔNG dùng
-    multiprocessing. Đã thử multiprocessing trước đó và bỏ: mỗi tiến trình
-    con tự nạp riêng 1 bản EasyOCR+VietOCR (~1-2GB/tiến trình), nhiều tiến
-    trình cùng lúc tranh chấp CPU không kiểm soát được — gây treo hàng chục
-    phút / tràn RAM thực tế trên máy CPU-only. Mục tiêu tool là chạy ổn định,
-    dự đoán được trên CẢ máy yếu (không GPU, ít RAM) — không đánh đổi lấy
-    tốc độ chưa chắc đạt được. Batch hoá OCR bên trong 1 trang
-    (core/ocr_engine.py) vẫn giữ nguyên, không mất lợi ích tốc độ.
+    Mặc định chạy TUẦN TỰ, 1 tiến trình duy nhất (core/ocr_pipeline.py) —
+    KHÔNG dùng multiprocessing. Trước đây đã thử multiprocessing và bỏ: mỗi
+    tiến trình con tự nạp riêng 1 bản EasyOCR+VietOCR (~1-2GB/tiến trình),
+    nhiều tiến trình cùng lúc tranh chấp CPU không kiểm soát được — gây treo
+    hàng chục phút / tràn RAM thực tế trên máy CPU-only. Mục tiêu tool là
+    chạy ổn định, dự đoán được trên CẢ máy yếu (không GPU, ít RAM) — không
+    đánh đổi lấy tốc độ chưa chắc đạt được ở mức mặc định. Batch hoá OCR bên
+    trong 1 trang (core/ocr_engine.py) vẫn giữ nguyên, không mất lợi ích tốc độ.
+
+    Cờ --workers (tuỳ chọn, mặc định 1) cho phép máy đủ CPU/RAM chủ động bật
+    chạy song song nhiều trang cùng lúc (core/ocr_pipeline.process_pdf_parallel).
+    core/system_check.py tự kiểm tra CPU/RAM máy trước khi chạy, cảnh báo và
+    tự hạ xuống mức an toàn nếu số tiến trình yêu cầu vượt quá — không đổi
+    hành vi mặc định, không ép máy yếu chạy song song.
 
     Cách dùng:
 
@@ -46,10 +52,11 @@ from pathlib import Path
 
 from core.address_cluster import cluster_rows
 from core.excel_export import export_to_excel
-from core.ocr_pipeline import process_pdf_sequential
+from core.ocr_pipeline import process_pdf_parallel, process_pdf_sequential
 from core.pdf_pipeline import MAX_PAGES, get_total_page_count
 from core.region_config import list_regions, load_region
 from core.result_store import build_page_result, flatten_rows, load_job_results, save_page_result
+from core.system_check import MAX_WORKERS, recommend_safe_workers
 
 
 def _default_job_dir(pdf_path: Path) -> Path:
@@ -167,6 +174,7 @@ def run(
     output_path: str | None = None,
     poppler_path: str | None = None,
     job_dir: Path | None = None,
+    workers: int = 1,
 ) -> Path:
     """Chạy toàn bộ pipeline, trả về đường dẫn file Excel đã ghi.
 
@@ -203,7 +211,14 @@ def run(
     for stale in job_dir.glob("page_*.json"):
         stale.unlink()
 
-    print("[1/4] Xử lý PDF tuần tự (1 tiến trình, không multiprocessing)...")
+    effective_workers, worker_warnings = recommend_safe_workers(workers)
+    for w in worker_warnings:
+        print(f"Cảnh báo: {w}")
+
+    if effective_workers > 1:
+        print(f"[1/4] Xử lý PDF song song ({effective_workers} tiến trình)...")
+    else:
+        print("[1/4] Xử lý PDF tuần tự (1 tiến trình, không multiprocessing)...")
     print(f"  (mỗi trang được ghi ngay ra {job_dir} khi xong — lỗi giữa chừng không mất trang đã OCR)")
     progress = _LiveProgress()
     progress.start()
@@ -224,13 +239,22 @@ def run(
         save_page_result(job_dir, page_result["page_num"], result)
 
     try:
-        page_results = process_pdf_sequential(
-            str(pdf),
-            poppler_path=poppler_path,
-            region=region,
-            on_page_done=_on_page_done,
-            on_column=progress.on_column,
-        )
+        if effective_workers > 1:
+            page_results = process_pdf_parallel(
+                str(pdf),
+                workers=effective_workers,
+                poppler_path=poppler_path,
+                region=region,
+                on_page_done=_on_page_done,
+            )
+        else:
+            page_results = process_pdf_sequential(
+                str(pdf),
+                poppler_path=poppler_path,
+                region=region,
+                on_page_done=_on_page_done,
+                on_column=progress.on_column,
+            )
     except Exception as e:
         saved = sorted(job_dir.glob("page_*.json"))
         print(
@@ -284,6 +308,17 @@ def main() -> None:
     parser.add_argument("-o", "--output", help="Đường dẫn file Excel xuất ra (mặc định: cùng tên PDF)")
     parser.add_argument("--poppler-path", help="Thư mục chứa binary poppler (cần trên Windows)")
     parser.add_argument("--list-regions", action="store_true", help="Liệt kê các khu vực đã cấu hình rồi thoát")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        choices=range(1, MAX_WORKERS + 1),
+        help=(
+            f"Số tiến trình OCR chạy song song (1-{MAX_WORKERS}, mặc định 1 = tuần tự, an toàn nhất "
+            f"cho máy yếu). Mỗi tiến trình tự nạp riêng model OCR (~1-2GB RAM) — công cụ sẽ tự kiểm "
+            f"tra CPU/RAM máy và hạ xuống mức an toàn nếu yêu cầu vượt quá, kèm cảnh báo."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -306,6 +341,7 @@ def main() -> None:
             region_name=args.region,
             output_path=args.output,
             poppler_path=args.poppler_path,
+            workers=args.workers,
         )
     except FileNotFoundError as e:
         print(f"Lỗi: {e}", file=sys.stderr)
