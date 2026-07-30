@@ -5,6 +5,8 @@ Module này KHÔNG chứa OCR; chỉ trả về toạ độ pixel để cell_rea
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import cv2
 import pdf2image
@@ -23,17 +25,24 @@ MAX_PAGES = 50
 
 def _detect_skew_angle(img_bgr: np.ndarray) -> float:
     """
-    Đo góc lệch (độ) của trang scan, dựa trên các đường kẻ ngang của bảng
-    bằng Hough Transform. Trả về góc trung vị của các đường gần ngang tìm được,
+    Đo góc lệch (độ) của trang scan bằng Hough Transform trên các đường kẻ
+    ngang của bảng. Trả về góc trung vị của các đường gần ngang tìm được,
     hoặc 0.0 nếu không đủ đường để ước lượng đáng tin (< 5 đường).
+
+    minLineLength=w//15 (không phải w//3) — cố tình nới lỏng để vẫn bắt được
+    khi đường kẻ bảng bị đứt đoạn (scan chất lượng thấp): ngưỡng quá chặt sẽ
+    không tìm được đoạn nào đủ dài, luôn trả 0.0 dù trang lệch thật, khiến
+    _deskew_image() bỏ qua và độ nghiêng dư đó phá vỡ detect_line_boundaries()
+    (kernel ngang chỉ cao 1px, rất nhạy với nghiêng). Đã kiểm chứng ngưỡng
+    nới lỏng này không gây dương tính giả trên trang không lệch thật.
     """
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     _, thresh = cv2.threshold(gray, 180, 255, cv2.THRESH_BINARY_INV)
     w = thresh.shape[1]
 
     lines = cv2.HoughLinesP(
-        thresh, 1, np.pi / 180, threshold=200,
-        minLineLength=w // 3, maxLineGap=20,
+        thresh, 1, np.pi / 180, threshold=100,
+        minLineLength=w // 15, maxLineGap=10,
     )
     if lines is None:
         return 0.0
@@ -50,25 +59,39 @@ def _detect_skew_angle(img_bgr: np.ndarray) -> float:
     return float(np.median(angles))
 
 
-def _deskew_image(img_pil: Image.Image, max_angle: float = 8.0) -> Image.Image:
+def _deskew_image(img_pil: Image.Image, max_angle: float = 8.0, max_iterations: int = 3) -> Image.Image:
     """
-    Xoay ảnh để chỉnh thẳng khi trang scan bị lệch, dựa trên góc đo được từ
-    _detect_skew_angle(). Không xoay nếu góc quá nhỏ (không đáng kể) hoặc quá
-    lớn (vượt max_angle — khả năng đo sai hơn là lệch thật).
+    Xoay ảnh để chỉnh thẳng khi trang scan bị lệch — xử lý đối xứng cả nghiêng
+    trái (góc âm) lẫn nghiêng phải (góc dương). Không xoay nếu góc quá nhỏ
+    (không đáng kể) hoặc tổng góc đã xoay vượt max_angle (khả năng đo sai
+    hơn là lệch thật).
+
+    Đo + xoay LẶP LẠI tối đa max_iterations lần thay vì chỉ 1 lần: ở góc lệch
+    lớn, 1 lần đo có thể ước lượng thiếu, để lại độ nghiêng dư đủ phá vỡ
+    detect_line_boundaries() (kernel dò đường kẻ ngang rất nhạy với nghiêng).
+    Đo lại góc dư sau mỗi lần xoay, dừng khi góc dư < 0.05° hoặc hết lượt.
     """
     img_bgr = cv2.cvtColor(np.array(img_pil), cv2.COLOR_RGB2BGR)
-    angle = _detect_skew_angle(img_bgr)
-    if abs(angle) < 0.05 or abs(angle) > max_angle:
-        return img_pil
-
     h, w = img_bgr.shape[:2]
     center = (w / 2, h / 2)
-    rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
-    rotated_bgr = cv2.warpAffine(
-        img_bgr, rotation_matrix, (w, h),
-        flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
-    )
-    return Image.fromarray(cv2.cvtColor(rotated_bgr, cv2.COLOR_BGR2RGB))
+
+    total_angle = 0.0
+    for _ in range(max_iterations):
+        angle = _detect_skew_angle(img_bgr)
+        if abs(angle) < 0.05:
+            break
+        if abs(total_angle + angle) > max_angle:
+            break
+        rotation_matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+        img_bgr = cv2.warpAffine(
+            img_bgr, rotation_matrix, (w, h),
+            flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+        )
+        total_angle += angle
+
+    if total_angle == 0.0:
+        return img_pil
+    return Image.fromarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
 
 
 def get_total_page_count(pdf_path: str, poppler_path: str | None = None) -> int:
@@ -79,20 +102,25 @@ def get_total_page_count(pdf_path: str, poppler_path: str | None = None) -> int:
     bao nhiêu trang bị bỏ qua — convert_pdf_to_images() tự cắt bớt nhưng
     không tự báo cho người dùng).
     """
-    kwargs = {"poppler_path": poppler_path} if poppler_path is not None else {}
+    kwargs: dict = {}
+    if poppler_path is not None:
+        kwargs["poppler_path"] = poppler_path
     info = pdf2image.pdfinfo_from_path(pdf_path, **kwargs)
     return int(info["Pages"])
 
 
-def convert_pdf_to_images(pdf_path: str, poppler_path: str | None = None) -> list[Image.Image]:
+def convert_pdf_to_images(
+    pdf_path: str, poppler_path: str | None = None, max_pages: int = MAX_PAGES
+) -> list[Image.Image]:
     """
-    Chuyển tối đa MAX_PAGES trang đầu của PDF thành list ảnh RGB ở DPI đã cấu
-    hình, tự động chỉnh thẳng (deskew) từng trang. PDF dài hơn MAX_PAGES
-    không báo lỗi — chỉ convert đúng MAX_PAGES trang đầu (không tốn công
-    render các trang không dùng tới). poppler_path: thư mục chứa binary
+    Chuyển tối đa `max_pages` trang đầu của PDF (mặc định MAX_PAGES) thành
+    list ảnh RGB ở DPI đã cấu hình, tự động chỉnh thẳng (deskew) từng trang.
+    PDF dài hơn không báo lỗi — chỉ convert đúng số trang yêu cầu (không tốn
+    công render các trang không dùng tới). poppler_path: thư mục chứa binary
     poppler (cần trên Windows; None nếu poppler đã có sẵn trong PATH).
     """
-    kwargs: dict = {"dpi": DPI, "last_page": MAX_PAGES}
+    last_page = max(1, min(max_pages, MAX_PAGES))
+    kwargs: dict = {"dpi": DPI, "last_page": last_page}
     if poppler_path is not None:
         kwargs["poppler_path"] = poppler_path
     images = pdf2image.convert_from_path(pdf_path, **kwargs)
@@ -125,8 +153,24 @@ def detect_line_boundaries(img_bgr: np.ndarray, edge_pad: int = 20) -> tuple[lis
     thresh = preprocess_for_line_detection(padded_bgr)
     h, w = thresh.shape
 
+    # Kích thước kernel morphology (w//40, h//40 — trước đây w//25, h//20):
+    # kernel càng lớn càng đòi hỏi đường kẻ phải LIÊN TỤC một đoạn dài mới
+    # "sống sót" qua bước erosion (MORPH_OPEN). Đã xác nhận thực tế: 1 số
+    # file PDF (scan chất lượng thấp hơn, đường kẻ bị đứt đoạn thay vì liền
+    # mạch — VD khuvuc17.pdf) có đường kẻ dọc dài nhất chỉ ~220px trong khi
+    # kernel cũ h//20 đòi hỏi ≥124px liên tục mới qua được, khiến hầu hết
+    # đường kẻ bị erosion xoá sạch → dò được 5/15 đường thay vì đủ 15 (số
+    # trang dài hơn còn dò được 0 đường kẻ ngang, mất trắng cấu trúc bảng).
+    # Không phải lỗi do ngưỡng nhị phân hoá (đã thử OTSU tự động, còn tệ hơn)
+    # — đây là do đường kẻ đứt đoạn thật, không phải mờ/nhạt. Kernel nhỏ hơn
+    # (w//40, h//40) cho phép cộng dồn nhiều đoạn ngắn thay vì đòi 1 đoạn dài
+    # duy nhất — test trên 2 file thật (khuvuc15, khuvuc17): khuvuc17 dò đủ
+    # 15/15 đường dọc cả 2 trang (trước đó 5 và 1), khuvuc15 không bị ảnh
+    # hưởng xấu (vẫn 15/15, chỉ dư nhiều nhất 1 đường ngang thừa — dòng thừa
+    # mảnh không có nội dung sẽ tự bị lọc bởi find_data_row_indices trong
+    # cell_readers.py, không gây sai lệch dữ liệu).
     # Đường ngang: morphology open theo chiều ngang, sum theo hàng
-    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (w // 25, 1))
+    hk = cv2.getStructuringElement(cv2.MORPH_RECT, (w // 40, 1))
     hl = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, hk, iterations=2)
     rsum = np.sum(hl, axis=1)
 
@@ -150,8 +194,9 @@ def detect_line_boundaries(img_bgr: np.ndarray, edge_pad: int = 20) -> tuple[lis
             merged.append(y)
     y_lines = merged
 
-    # Đường dọc: morphology open theo chiều dọc, sum theo cột
-    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, h // 20))
+    # Đường dọc: morphology open theo chiều dọc, sum theo cột (xem ghi chú
+    # kernel ở đường ngang phía trên — cùng lý do, cùng đổi 20 -> 40).
+    vk = cv2.getStructuringElement(cv2.MORPH_RECT, (1, h // 40))
     vl = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, vk, iterations=2)
     csum = np.sum(vl, axis=0)
 
@@ -173,6 +218,16 @@ def detect_line_boundaries(img_bgr: np.ndarray, edge_pad: int = 20) -> tuple[lis
     y_lines = [y - edge_pad for y in y_lines]
     x_lines = [x - edge_pad for x in x_lines]
 
+    # KHÔNG lọc nhiễu lề theo vị trí pixel cố định (đã thử — bỏ, xem lịch sử
+    # commit): 1 file có đường kẻ bảng THẬT nằm rất gần mép ảnh (VD
+    # khuvuc15.pdf, mép phải chỉ cách rìa ảnh 38px), trong khi file khác có
+    # vệt mờ rác lại nằm gần mép y hệt vậy (VD khuvuc16.pdf, vệt mờ cách rìa
+    # ảnh ~38px) — không thể phân biệt "đường thật gần mép" với "rác gần mép"
+    # chỉ dựa vào khoảng cách tới rìa ảnh, mọi ngưỡng cố định đều có file thật
+    # bị vỡ. Việc loại rác đường kẻ (dù nằm ở đâu quanh bảng) do đó dồn hẳn
+    # vào xác thực bằng NỘI DUNG OCR (core/cell_readers.choose_column_alignment,
+    # luôn chạy cho mọi trang — xem ocr_pipeline._ocr_one_page) — đáng tin cậy
+    # hơn hẳn mọi phỏng đoán dựa trên đặc điểm hình ảnh (vị trí/độ dày/độ đậm).
     return y_lines, x_lines
 
 
@@ -225,37 +280,73 @@ def _local_gap_candidates(x_lines_page: list[int], n_expected: int) -> list[tupl
     ]
 
 
+_MAX_EDGE_DROP = 3  # xem ghi chú trong get_col_boundary_candidates()
+
+
 def get_col_boundary_candidates(
     x_lines_page: list[int], col_global: list[int]
 ) -> list[tuple[list[int], str]]:
     """
-    Khi x_lines_page thiếu đường so với col_global: trả về TẤT CẢ giả thuyết
-    hợp lý về vị trí đường bị thiếu (đầu/giữa/cuối), sắp theo độ ưu tiên —
-    KHÔNG tự chọn giả thuyết nào đúng. Ưu tiên _local_gap_candidates() (ngoại
-    suy bằng khoảng cách thật của chính trang) khi thiếu đúng 1 đường, sau đó
-    mới tới các giả thuyết khớp đoạn con với col_global (affine-fit toàn cục).
-    Việc xác thực giả thuyết nào đúng bằng nội dung OCR thuộc về
-    core/cell_readers.py. Trả về [] nếu không có gì để đoán.
+    Sinh TẤT CẢ giả thuyết hợp lý về vị trí NUM_COLS+1 đường kẻ cột thật của
+    trang — đếm đủ số đường kẻ KHÔNG đồng nghĩa vị trí đúng (rác lề + thiếu
+    đường mép có thể triệt tiêu nhau về số lượng). KHÔNG tự chọn giả thuyết
+    nào đúng — việc xác thực bằng nội dung OCR thuộc về
+    cell_readers.choose_column_alignment() (luôn được gọi cho mọi trang).
+
+    Chiến lược: rác (vệt mờ/bóng gáy) luôn tập trung ở 1 đầu (trái hoặc
+    phải). Thử bỏ 0..3 điểm ở đầu và/hoặc cuối x_lines_page; nếu phần còn
+    lại vừa đúng NUM_COLS+1 thì dùng thẳng, thiếu đúng 1 thì ngoại suy thêm
+    (_local_gap_candidates). Luôn có 1 phương án affine toàn cục dự phòng
+    cuối danh sách. Trả về [] nếu không đủ dữ liệu để suy luận.
     """
     n = len(col_global)
     k = len(x_lines_page)
-    if k >= n or k < 2:
+    if k < 2:
         return []
 
-    local_candidates = _local_gap_candidates(x_lines_page, n)
+    candidates: list[tuple[list[int], str]] = []
+    if k == n:
+        candidates.append((list(x_lines_page), "per-page"))
 
-    scored: list[tuple[list[int], str, float]] = []
-    for start in range(0, n - k + 1):
-        subset = col_global[start:start + k]
-        scale, offset, residual = _fit_affine(x_lines_page, subset)
-        aligned = [int(g * scale + offset) for g in col_global]
-        label = f"aligned(subset,n={k},thieu_truoc_diem={start})"
-        scored.append((aligned, label, residual))
+    max_drop = min(_MAX_EDGE_DROP, k - 2)
+    for drop_front in range(0, max_drop + 1):
+        for drop_back in range(0, max_drop + 1):
+            if drop_front == 0 and drop_back == 0:
+                continue  # đã xét ở "per-page" (nếu k==n) hoặc sẽ xét ở nhánh k!=n bên dưới
+            end = k - drop_back if drop_back else k
+            remaining = x_lines_page[drop_front:end]
+            m = len(remaining)
+            if m < 2:
+                continue
+            tag = f"drop(dau={drop_front},cuoi={drop_back})"
+            if m == n:
+                candidates.append((list(remaining), tag))
+            elif m == n - 1:
+                for aligned, glabel in _local_gap_candidates(remaining, n):
+                    candidates.append((aligned, f"{tag}+{glabel}"))
 
-    scored.sort(key=lambda c: c[2])
-    affine_candidates = [(aligned, label) for aligned, label, _ in scored]
+    # k != n mà không rơi vào vòng lặp trên (m==k không đổi khi drop=0) — vẫn
+    # cần xét chính x_lines_page nguyên bản khi thiếu/thừa vượt quá max_drop.
+    if k != n and k >= 2:
+        if k == n - 1:
+            candidates = _local_gap_candidates(x_lines_page, n) + candidates
+        elif k < n:
+            scored: list[tuple[list[int], str, float]] = []
+            for start in range(0, n - k + 1):
+                subset = col_global[start:start + k]
+                scale, offset, residual = _fit_affine(x_lines_page, subset)
+                aligned = [int(g * scale + offset) for g in col_global]
+                scored.append((aligned, f"aligned(subset,n={k},thieu_truoc_diem={start})", residual))
+            scored.sort(key=lambda c: c[2])
+            candidates += [(aligned, label) for aligned, label, _ in scored]
 
-    return local_candidates + affine_candidates
+    # Dự phòng cuối cùng: affine toàn cục theo điểm đầu/cuối — dùng khi không
+    # giả thuyết nào ở trên xác thực được bằng nội dung.
+    scale, offset, _ = _fit_affine([x_lines_page[0], x_lines_page[-1]], [col_global[0], col_global[-1]])
+    aligned = [int(g * scale + offset) for g in col_global]
+    candidates.append((aligned, f"aligned(n={k},fallback)"))
+
+    return candidates
 
 
 def align_col_boundaries(x_lines_page: list[int], col_global: list[int]) -> tuple[list[int], str]:
@@ -324,6 +415,12 @@ def prescan_column_structure(images: list[Image.Image]) -> tuple[list[int], list
     else:
         col_global = all_lines_per_page[0][1]
 
+    # col_global chỉ là ĐIỂM KHỞI ĐẦU/tham chiếu hình học — không phải kết
+    # quả cuối. Vị trí cột thật của TỪNG trang luôn được xác thực lại bằng
+    # nội dung OCR (cell_readers.choose_column_alignment(), chạy bắt buộc
+    # cho mọi trang — xem ocr_pipeline._ocr_one_page), nên dù col_global có
+    # lệch (VD do các trang "vừa đủ 15 đường" trùng hợp đều lệch cùng kiểu)
+    # vẫn không làm sai kết quả cuối, chỉ ảnh hưởng chất lượng đoán ban đầu.
     return col_global, all_lines_per_page
 
 

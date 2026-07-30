@@ -88,6 +88,23 @@ class OcrEngine:
 
         self.viet_predictor = self._init_vietocr(self.device)
 
+    def clear_device_cache(self) -> None:
+        """
+        Giải phóng bộ nhớ GPU tích luỹ (MPS/CUDA) — gọi sau mỗi trang OCR
+        xong. PyTorch trên MPS (GPU Apple Silicon) không tự giải phóng bộ
+        nhớ trung gian đáng tin cậy như CUDA: qua nhiều trang, bộ nhớ không
+        còn dùng vẫn bị giữ lại, cộng dồn tới khi tràn GPU (đã xác nhận thực
+        tế: "MPS backend out of memory" ở khoảng trang 5-8 của 1 PDF 50
+        trang, dù chỉ chạy 1 tiến trình duy nhất — không liên quan
+        --workers). Khi tràn, các batch OCR lỗi hàng loạt và bị coi là rỗng
+        qua cơ chế fallback (_call_with_fallback), làm confidence tụt dần
+        theo thời gian chạy chứ không phải do lỗi nhất thời.
+        """
+        if self.device == "mps":
+            torch.mps.empty_cache()
+        elif self.device == "cuda":
+            torch.cuda.empty_cache()
+
     @staticmethod
     def _init_vietocr(device: str):
         """Nạp VietOCR predictor; trả về None nếu không khởi động được (fallback sang EasyOCR ở nơi gọi)."""
@@ -134,6 +151,7 @@ class OcrEngine:
         normal_idx, outlier_idx = _split_outliers(cell_images, max_outlier_area_ratio)
 
         def _run(indices: list[int]) -> dict[int, list]:
+            """OCR các ảnh tại `indices` (chia lô max_batch_size), trả {chỉ số gốc: kết quả EasyOCR}."""
             if not indices:
                 return {}
             out: dict[int, list] = {}
@@ -193,14 +211,27 @@ class OcrEngine:
         """
         if not line_images:
             return []
-        if self.viet_predictor is None:
+        predictor = self.viet_predictor
+        if predictor is None:
             return [CellOcrResult(text="", confidence=0.0) for _ in line_images]
 
         def _call(imgs: list[Image.Image]) -> list[tuple[str, float]]:
+            """Gọi VietOCR predict_batch() cho 1 lô ảnh, trả list (text, prob)."""
             # predict_batch trả kiểu khác nhau tuỳ return_prob (thư viện không
             # khai báo overload) — ta luôn gọi return_prob=True nên ép kiểu
             # tường minh.
-            raw = self.viet_predictor.predict_batch(imgs, return_prob=True)
+            #
+            # torch.no_grad() BẮT BUỘC ở đây: thư viện vietocr (Predictor.
+            # predict_batch -> translate) KHÔNG tự bọc no_grad() nội bộ (khác
+            # với easyocr đã tự làm) — mỗi lần gọi mà thiếu no_grad() sẽ giữ
+            # lại toàn bộ đồ thị tính gradient dù chỉ suy luận (inference),
+            # tích luỹ bộ nhớ THẬT SỰ bị tham chiếu (không phải cache rảnh)
+            # qua từng ảnh/trang cho tới khi tràn GPU — đã xác nhận thực tế:
+            # torch.mps/cuda.empty_cache() KHÔNG giải phóng được bộ nhớ này
+            # vì nó vẫn đang bị đồ thị gradient giữ tham chiếu, không phải do
+            # chưa dọn cache.
+            with torch.no_grad():
+                raw = predictor.predict_batch(imgs, return_prob=True)
             texts, probs = cast(tuple[list[str], list[float]], raw)
             return list(zip(texts, probs))
 
@@ -244,11 +275,13 @@ class OcrEngine:
         normal_idx, outlier_idx = _split_outliers(cell_images, max_outlier_area_ratio)
 
         def _detect(imgs: list[np.ndarray]) -> list:
+            """Chạy detector EasyOCR (không nhận dạng chữ) cho 1 lô ảnh đã pad cùng kích thước."""
             img_stack, _grey_stack = reformat_input_batched(imgs)
             horizontal_list_agg, _free_list_agg = self.easyocr_reader.detect(img_stack, reformat=False)
             return horizontal_list_agg
 
         def _run(indices: list[int]) -> dict[int, list]:
+            """Detect box cho các ảnh tại `indices` (chia lô max_batch_size), trả {chỉ số gốc: list box}."""
             if not indices:
                 return {}
             out: dict[int, list] = {}

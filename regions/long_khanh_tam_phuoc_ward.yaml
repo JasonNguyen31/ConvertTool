@@ -1,0 +1,7 @@
+name: long_khanh_tam_phuoc_ward
+province: Đồng Nai
+ward_type: Phường
+ward: Tam Phước
+sub_units:
+  - type: KP
+    name: Long Khánh 1

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from core.cell_readers import RowCells
-from core.confidence import RED_THRESHOLD, YELLOW_THRESHOLD, score_row
+from core.confidence import CONFIDENCE_THRESHOLD, score_row
 
 
 def build_page_result(
@@ -23,8 +23,7 @@ def build_page_result(
     row_indices: list[int],
     row_boundaries: list[int],
     col_boundaries: list[int],
-    red_threshold: float = RED_THRESHOLD,
-    yellow_threshold: float = YELLOW_THRESHOLD,
+    threshold: float = CONFIDENCE_THRESHOLD,
 ) -> dict[str, Any]:
     """Gộp rows (đã OCR + clean) với row_indices/row_boundaries/col_boundaries
     (hình học từ pdf_pipeline.py) thành 1 dict JSON-serializable.
@@ -36,7 +35,7 @@ def build_page_result(
     page_rows = []
     for row, row_idx in zip(rows, row_indices):
         y1, y2 = row_boundaries[row_idx], row_boundaries[row_idx + 1]
-        row_conf = score_row(row, red_threshold, yellow_threshold)
+        row_conf = score_row(row, threshold)
         cells_out = []
         for col, cell in enumerate(row.cells):
             x1, x2 = col_boundaries[col], col_boundaries[col + 1]
@@ -45,7 +44,7 @@ def build_page_result(
                     "col": col,
                     "text": cell.text,
                     "confidence": cell.confidence,
-                    "alert": row_conf.cells[col].alert,  # "ok" | "yellow" | "red"
+                    "alert": row_conf.cells[col].alert,  # "ok" | "yellow"
                     "manually_corrected": False,  # dành cho Giai đoạn 5 (web sửa tay)
                     "bbox": {"x1": x1, "y1": y1, "x2": x2, "y2": y2},
                 }
@@ -56,6 +55,7 @@ def build_page_result(
 
 
 def save_page_result(job_dir: Path, page_num: int, result: dict[str, Any]) -> Path:
+    """Ghi result (từ build_page_result) ra job_dir/page_<NNNN>.json. Trả về đường dẫn đã ghi."""
     job_dir.mkdir(parents=True, exist_ok=True)
     path = job_dir / f"page_{page_num:04d}.json"
     with open(path, "w", encoding="utf-8") as f:
@@ -64,6 +64,7 @@ def save_page_result(job_dir: Path, page_num: int, result: dict[str, Any]) -> Pa
 
 
 def load_page_result(path: Path) -> dict[str, Any]:
+    """Đọc 1 file page_*.json về dict."""
     with open(path, encoding="utf-8") as f:
         return json.load(f)
 

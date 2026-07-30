@@ -1,0 +1,7 @@
+name: tan_van_bien_hoa_ward
+province: Đồng Nai
+ward_type: Phường
+ward: Biên Hòa
+sub_units:
+  - type: KP
+    name: Tân Vạn 1

@@ -28,23 +28,45 @@ _JUNK_PREFIX = re.compile(r"^[\[\(/|;.\s]+")
 
 # Từ khoá đơn vị hành chính cấp thôn/xóm — dùng chung trên cả nước (không
 # phải tên riêng địa phương), đánh dấu điểm bắt đầu chắc chắn của địa chỉ
-# thật để nhận diện rác đứng trước nó.
-_ADDR_MARKER_WORDS = r"(?:Tổ|Ấp|Thôn|Xóm|Khu\s*phố|KP)\b"
+# thật. Dùng lookahead (?![A-Za-z]) thay vì \b cho KP/Ấp — "Kp3" (viết liền,
+# không cách trước số) không có ranh giới từ giữa "P" và "3" (cả 2 đều chữ/
+# số) nên \bKP\b sẽ KHÔNG khớp dù "Kp3" và "KP 3" cùng nghĩa (cùng lý do đã
+# áp dụng cho _addr_admin_type trong address_cluster.py).
+_ADDR_MARKER_WORDS = r"(?:Tổ|Ấp|Thôn|Xóm|Khu\s*phố|KP)(?![A-Za-z])"
 
-# Các từ/cụm rác lặp lại ở đầu ô địa chỉ 3 cột Thường trú/Tạm trú/Nơi ở hiện
-# tại — nghi là watermark/dấu mộc mờ trên bản scan (dạng "-ginal", "Nai")
-# bị OCR cố đọc thành chữ mỗi lần thay vì nhận ra là nhiễu nền.
-_ADDR_JUNK_WORDS = r"(?:dong\s*nai|nai|name\.?|mang\s*n[aă]m|vi+e?\s*nai|[a-z]*ginal|congnal|pung\s*nai)\b\.?"
+# Số nhà thật luôn NGẮN: tối đa 1 chữ cái ASCII đứng trước + tối đa 4 chữ số
+# + tối đa 1 chữ cái đứng sau, có thể lặp lại 1-2 lần nữa cách bởi dấu gạch
+# chéo (VD "172/10M", "K2/52", "196/9A", "172/10/23"). Cố tình SIẾT chặt (so
+# với 1 bản trước đó cho phép tới 15 ký tự số/chữ xen kẽ tuỳ ý) — bản lỏng
+# hơn từng khớp NHẦM cả chuỗi rác dài như "Do11g1xal", "10000011111115",
+# "170115" thành "số nhà hợp lệ" rồi giữ lại (xác nhận thực tế: khu vực Long
+# Khánh 1 không có số nhà thật đứng trước "Tổ", nên MỌI chuỗi số/chữ đứng đó
+# đều là rác). Số nhà thật hiếm khi dài quá 4 chữ số liền hoặc lẫn nhiều chữ
+# cái xen kẽ — rác watermark thường dài hơn hoặc lẫn chữ/số lộn xộn hơn.
+_HOUSE_NUM_RE = r"[A-Za-z]?\d{1,4}[A-Za-z]?(?:/[A-Za-z0-9]{1,4}){0,2}"
 
-# Số/token đứng đầu (VD "170115", "2019", "0)") chỉ coi là rác nếu ngay sau
-# nó là 1 từ rác đã biết hoặc 1 từ khoá địa chỉ — số nhà thật luôn theo sau
-# bởi dấu phẩy hoặc ký tự khác (VD "172/12V,"), không khớp điều kiện này nên
-# không bị xoá nhầm.
-_LEADING_DIGIT_BEFORE_JUNK_OR_MARKER = re.compile(
-    rf"^\d{{1,8}}\)?\s*(?=(?:{_ADDR_JUNK_WORDS}|{_ADDR_MARKER_WORDS}))",
+# ĐIỂM NEO để cắt rác đầu chuỗi: thay vì liệt kê MỌI biến thể rác có thể xuất
+# hiện (watermark mờ trên bản scan bị OCR đọc thành chữ ngẫu nhiên — "mongnal",
+# "wongsai", "compongnal"... không bao giờ liệt kê hết), tìm vị trí bắt đầu
+# ĐẦU TIÊN của 1 địa chỉ THẬT: "Số nhà ..." hoặc 1 từ khoá đơn vị hành chính
+# (Tổ/Ấp/KP/Khu phố), có thể có số nhà đứng ngay trước nó (chỉ cách nhau bởi
+# dấu phẩy/khoảng trắng — nếu số nhà và từ khoá cách nhau bởi 1 đoạn văn bản
+# khác, VD "<số nhà>, đường ABC, KP...", đoạn xen giữa đó sẽ bị cắt mất cùng
+# rác — hạn chế đã biết, đổi lại xử lý đúng phần lớn thực tế: rác luôn là
+# watermark ngẫu nhiên bám sát ngay trước địa chỉ thật, không có đoạn hợp lệ
+# xen giữa).
+_REAL_ADDR_START_RE = re.compile(
+    rf"(?:(?:^|(?<=[\s\"'(\[])){_HOUSE_NUM_RE}\s*,?\s*)?(?:S[ôố]\s*nh[àa]|{_ADDR_MARKER_WORDS})",
     re.IGNORECASE,
 )
-_ADDR_JUNK_WORD_PREFIX = re.compile(rf"^{_ADDR_JUNK_WORDS}\s*", re.IGNORECASE)
+# (?:^|(?<=[\s"'(\[])) trước _HOUSE_NUM_RE: bắt buộc "số nhà" chỉ được coi là
+# hợp lệ nếu đứng ngay đầu chuỗi hoặc ngay sau khoảng trắng/dấu ngoặc/nháy —
+# không cho phép khớp GIỮA CHỪNG 1 dãy số rác dài hơn (VD rác
+# "0301120020111120013" đứng liền trước "Số nhà 172/10M" — nếu không có ràng
+# buộc này, regex có thể "cắt vừa đủ" 1 đoạn cuối của dãy rác đó để nó khớp
+# dạng số nhà rồi dừng ngay trước "Số nhà" thật, để sót lại phần đầu dãy
+# rác). Chấp nhận thêm dấu ngoặc/nháy (OCR hay lẫn "172/10/2" vào giữa 1 cặp
+# nháy kép do đọc nhầm nét mực) bên cạnh khoảng trắng thuần.
 
 # Địa chỉ thật trong biểu mẫu này luôn có cấu trúc nhiều đoạn ngăn cách bởi
 # dấu phẩy (VD "..., KP..., Phường..., Tỉnh..."). Một ô sau khi làm sạch mà
@@ -63,26 +85,40 @@ def _viet_base(s: str) -> str:
 
 def clean_text(text: str) -> str:
     """
-    Xoá ký tự/từ rác ở đầu chuỗi địa chỉ do OCR đọc nhầm đường kẻ bảng hoặc
-    watermark mờ trên bản scan. Bóc dần từng lớp rác (số lẻ, từ rác đã biết)
-    cho tới khi gặp phần địa chỉ thật hoặc hết chuỗi; nếu kết quả cuối không
-    còn dấu hiệu gì của 1 địa chỉ thật, trả về rỗng thay vì giữ rác lại.
+    Xoá rác ở đầu chuỗi địa chỉ do OCR đọc nhầm watermark/vệt mực mờ trên bản
+    scan. Thay vì liệt kê từng biến thể rác (blacklist không bao giờ đủ vì
+    rác là watermark gần như ngẫu nhiên), tìm vị trí bắt đầu ĐẦU TIÊN của 1
+    địa chỉ thật (_REAL_ADDR_START_RE) và cắt bỏ mọi thứ đứng trước nó — chỉ
+    cần biết địa chỉ thật bắt đầu ra sao, không cần biết rác trông thế nào.
     """
     text = _JUNK_PREFIX.sub("", text.strip())
     text = re.sub(r"^[^a-zA-Z0-9À-ɏḀ-ỿ]+", "", text)
     text = text.strip()
 
-    for _ in range(3):
-        stripped = _LEADING_DIGIT_BEFORE_JUNK_OR_MARKER.sub("", text)
-        stripped = _ADDR_JUNK_WORD_PREFIX.sub("", stripped)
-        if stripped == text:
-            break
-        text = stripped.strip()
-
-    if text and "," not in text and not _HAS_ADDR_MARKER.search(text):
+    m = _REAL_ADDR_START_RE.search(text)
+    if m:
+        text = text[m.start():]
+    elif "," not in text and not _HAS_ADDR_MARKER.search(text):
+        # Không tìm được điểm bắt đầu địa chỉ hợp lệ nào, và cũng không còn
+        # dấu hiệu gì khác của 1 địa chỉ thật — coi là ô trống/rác hoàn toàn.
         return ""
 
     return text.strip()
+
+
+def looks_like_clean_address(text: str) -> bool:
+    """
+    True nếu text bắt đầu ĐÚNG bằng 1 địa chỉ thật (Số nhà/Tổ/Ấp/KP/Khu phố)
+    — tức KHÔNG còn ký tự rác nào đứng trước sau khi qua clean_text(). Dùng
+    ở cell_readers.py để chỉ tô vàng khi rác THẬT SỰ CÒN SÓT lại sau khi làm
+    sạch, không tô chỉ vì có cắt bớt gì đó — cắt sạch hoàn toàn không đáng
+    cảnh báo (tô tràn lan khi rác đã bị loại đúng sẽ khiến người xem hiểu
+    nhầm chất lượng file kém hơn thực tế). Ô rỗng coi là "sạch" (rỗng có thể
+    hợp lệ, không phải rác).
+    """
+    if not text:
+        return True
+    return _REAL_ADDR_START_RE.match(text) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +566,12 @@ _ETHNIC_MAP = {
     "XTIENG": "Xtiêng", "STIENG": "Xtiêng",
     "MNONG": "Mnông", "MNÔNG": "Mnông",
 }
+
+# Tập tên dân tộc HỢP LỆ (giá trị chuẩn sau khi clean_ethnic() xử lý xong) —
+# dùng ở cell_readers.py để đánh dấu (tô vàng) ô Dân tộc không khớp bất kỳ
+# tên nào trong danh sách này, độc lập với confidence OCR (rác không
+# fuzzy-match được vẫn có thể có confidence cao nếu ảnh scan rõ nét).
+VALID_ETHNIC_NAMES = set(_ETHNIC_MAP.values())
 
 
 def clean_ethnic(text: str) -> str:

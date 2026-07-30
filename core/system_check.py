@@ -52,19 +52,15 @@ def get_total_ram_gb() -> float | None:
         return None
 
 
-def recommend_safe_workers(requested: int) -> tuple[int, list[str]]:
+def _compute_safe_workers() -> tuple[int, int, float | None, list[str]]:
     """
-    So khớp `requested` (số tiến trình người dùng muốn chạy) với cấu hình máy
-    hiện tại. Trả về (số tiến trình thực tế nên dùng, list cảnh báo để in ra
-    CLI). Không tự tăng số tiến trình lên — chỉ hạ xuống khi phát hiện máy
-    không đủ RAM/CPU, và luôn giải thích rõ lý do.
+    Tính số tiến trình an toàn tối đa theo CPU/RAM máy hiện tại (không quan
+    tâm người dùng muốn chạy bao nhiêu) — dùng chung cho cả
+    recommend_safe_workers() (hạ xuống khi người dùng yêu cầu vượt an toàn)
+    và auto_select_workers() (tự chọn khi người dùng không chỉ định gì).
+    Trả về (safe_workers, cpu_count, total_ram_gb, cảnh báo phát sinh khi tính).
     """
     warnings: list[str] = []
-    requested = max(1, min(requested, MAX_WORKERS))
-
-    if requested == 1:
-        return 1, warnings
-
     cpu_count = os.cpu_count() or 1
     total_ram_gb = get_total_ram_gb()
 
@@ -78,7 +74,23 @@ def recommend_safe_workers(requested: int) -> tuple[int, list[str]]:
             "Không xác định được tổng RAM máy — giả định máy yếu, chỉ cho phép 1 tiến trình."
         )
 
-    safe_workers = min(requested, safe_by_cpu, safe_by_ram)
+    safe_workers = max(1, min(MAX_WORKERS, safe_by_cpu, safe_by_ram))
+    return safe_workers, cpu_count, total_ram_gb, warnings
+
+
+def recommend_safe_workers(requested: int) -> tuple[int, list[str]]:
+    """
+    So khớp `requested` (số tiến trình người dùng TỰ CHỈ ĐỊNH qua --workers)
+    với cấu hình máy hiện tại. Trả về (số tiến trình thực tế nên dùng, list
+    cảnh báo để in ra CLI). Không tự tăng số tiến trình lên — chỉ hạ xuống
+    khi phát hiện máy không đủ RAM/CPU, và luôn giải thích rõ lý do.
+    """
+    requested = max(1, min(requested, MAX_WORKERS))
+    if requested == 1:
+        return 1, []
+
+    safe_workers, cpu_count, total_ram_gb, warnings = _compute_safe_workers()
+    safe_workers = min(requested, safe_workers)
 
     if safe_workers < requested:
         ram_txt = f"{total_ram_gb:.1f}GB" if total_ram_gb is not None else "không xác định"
@@ -92,3 +104,20 @@ def recommend_safe_workers(requested: int) -> tuple[int, list[str]]:
         )
 
     return max(1, safe_workers), warnings
+
+
+def auto_select_workers() -> tuple[int, list[str]]:
+    """
+    Tự động chọn số tiến trình song song khi người dùng KHÔNG tự chỉ định
+    --workers — khác với recommend_safe_workers() (chỉ hạ khi người dùng
+    YÊU CẦU vượt an toàn), hàm này tự đề xuất luôn con số an toàn cao nhất
+    máy hiện tại đáp ứng được (tối đa MAX_WORKERS), để tận dụng máy khỏe mà
+    người dùng không cần tự gõ số hay tự kiểm tra CPU/RAM.
+    """
+    safe_workers, cpu_count, total_ram_gb, warnings = _compute_safe_workers()
+    ram_txt = f"{total_ram_gb:.1f}GB" if total_ram_gb is not None else "không xác định"
+    warnings.append(
+        f"Không chỉ định --workers — tự động kiểm tra máy ({cpu_count} lõi CPU, {ram_txt} RAM) "
+        f"và chọn chạy {safe_workers} tiến trình song song. Dùng --workers N để tự chỉ định số khác."
+    )
+    return safe_workers, warnings

@@ -1,0 +1,7 @@
+name: binh_hoa_bien_hoa_ward
+province: Đồng Nai
+ward_type: Phường
+ward: Biên Hòa
+sub_units:
+- type: KP
+  name: Bình Hoá

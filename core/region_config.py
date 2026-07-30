@@ -38,6 +38,7 @@ def list_regions() -> list[str]:
 
 
 def _region_path(name: str) -> Path:
+    """Đường dẫn file regions/<name>.yaml."""
     return REGIONS_DIR / f"{name}.yaml"
 
 
@@ -92,6 +93,7 @@ def save_region(name: str, data: dict[str, Any]) -> Path:
 
 
 def delete_region(name: str) -> None:
+    """Xoá regions/<name>.yaml. Raise FileNotFoundError nếu chưa tồn tại."""
     path = _region_path(name)
     if not path.exists():
         raise FileNotFoundError(f"Khu vực '{name}' không tồn tại ({path}).")

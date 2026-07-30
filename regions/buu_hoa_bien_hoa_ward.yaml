@@ -1,7 +1,7 @@
-name: dong_nai_bien_hoa
+name: buu_hoa_bien_hoa_ward
 province: Đồng Nai
 ward_type: Phường
 ward: Biên Hòa
 sub_units:
-- type: KP
-  name: Bình Hoá
+  - type: KP
+    name: Bửu Hòa 3
